@@ -1,9 +1,9 @@
 # Enfusion MCP development plan
 
-**Resume work** · Read [AGENTS.md](../AGENTS.md) and the
-[current checkpoint](HANDOFF.md#resume-point). Update [HANDOFF.md](HANDOFF.md)
-when work advances. This plan owns task definitions and acceptance criteria.
-Keep task IDs stable so an unfinished step remains addressable.
+**Next development task** · [D01 · Docker distribution](#d01) will let a
+Linux user start the MCP server without installing Python or uv on the host.
+The [handoff](HANDOFF.md#resume-point) tracks progress and dependencies.
+The first live editor trial remains a separate [V08](#v08) milestone.
 
 **Baseline** · 2026-12-24 · `main` at `12cb93c` · `0.1.0a0`
 
@@ -44,7 +44,9 @@ and [offline measurements](PERFORMANCE.md).
 ## Delivery order
 
 P0 blocks accepting a write candidate. P1 is required for the first supported release.
-P2 denotes work that can follow it. Tasks V01–V07 use synthetic data only.
+P2 denotes work that can follow it. D01 is the next independent packaging
+task. The existing native release path remains available without Docker.
+V01–V07 and D01 use synthetic data only.
 V08 onward requires the specific live access described below. An owner is the
 component responsible for the change. Integrate overlapping files sequentially.
 
@@ -57,6 +59,7 @@ component responsible for the change. Integrate overlapping files sequentially.
 | [V05](#v05) | P1 | Readiness, review and recovery UX · MCP and CLI | V04 | A08–A11, G02 |
 | [V06](#v06) | P0 | Catalog and candidate builds · packaging | V04, can overlap V05 | G01 |
 | [V07](#v07) | P1 | Large maps and regression checks · bridge and tests | V05, V06 | G03, G04 |
+| [D01](#d01) | Next | Docker distribution and client setup · packaging | V07, independent of live editor access | Installation usability |
 | [V08](#v08) | P0 | Read-only Workbench qualification · integration | V01–V07 and reviewed installation | A01–A04, A09, A14, G01 |
 | [V09](#v09) | P0 | Verified resources and first live plan · content and QA | V08 | G01 |
 | [V10](#v10) | P0 | Controlled writes, rollback and Undo · release QA | V09, separate candidate and plan approvals | A01–A08, G01–G03 |
@@ -268,10 +271,52 @@ in V10. Never use a larger timeout or retry as the sole fix.
 Python version, lint the workflow and run the frozen checks, both MCP
 lifecycles and package verification locally on Linux. Keep live checks opt-in.
 
-**Hosted verification still required** · On the first authorized push or PR,
-run the same checks on clean Linux CI for Python 3.11–3.14. Record the run
-and resolve any failures before V11. Local acceptance does not establish a
-hosted matrix result or permit publication.
+**Hosted verification** · The [Linux matrix for `268a297`](https://github.com/jecacs/enfusion-mcp/actions/runs/51794765379)
+passed on Python 3.11–3.14. Require a passing run for the specific release
+revision before V11. This matrix uses simulated editor responses.
+
+### D01
+
+**Docker distribution · Planned.** A Linux map author with Docker Engine
+and an MCP client should be able to build and start the server without a
+host Python installation, uv, a virtual environment or a model API key.
+Keep the native checkout workflow for developers. Workbench and Proton
+remain on the host. Docker packaging does not enable vegetation creation.
+
+| Step | Deliverable | Acceptance |
+| --- | --- | --- |
+| D01.1 | A reproducible image build using the locked project dependencies, a minimal runtime and a restricted build context | Build from a clean checkout with Docker alone. Exclude development caches, local configuration, state, project files and credentials. Verify the default catalog, bridge identity and closed write capability |
+| D01.2 | A direct STDIO launch configuration for MCP clients using `docker run --rm -i` without a TTY | Demonstrate discovery, tool listing, `vegetation_catalog` and clean shutdown on stdin EOF. Keep stdout reserved for MCP. No background HTTP server or published port |
+| D01.3 | Linux networking, Proton drive mapping and persistent state | Test host loopback access with a fake listener. Verify both project path spellings, a second checkout rejection, read-only project access and a private writable state directory that survives container replacement |
+| D01.4 | Client examples, maintenance instructions and a Linux CI smoke test | Exercise startup, inspection, a restart and two concurrent clients on synthetic fixtures. Document backup, upgrades, ownership, failure diagnosis and how to return to the native setup |
+
+**First implementation step** · Design the mount and identity tests against
+[config.py](../src/enfusion_mcp/config.py), [path_types.py](../src/enfusion_mcp/path_types.py)
+and [ledger.py](../src/enfusion_mcp/ledger.py) before writing client examples.
+
+- Use the existing loopback-only transport. Evaluate Linux host networking
+  for the host's `127.0.0.1:5775`. Document its isolation trade-off. Never
+  broaden the Workbench listener or require access to the Docker socket
+  inside the server container.
+- Preserve the canonical project and world identity across native and
+  container clients. Expose only necessary mapping evidence and project data
+  as read-only. Test `dosdevices` links with C: and Z: mappings, spaces,
+  Unicode, paths outside the prefix and missing targets. Do not mount the
+  entire host root to satisfy a drive alias.
+- Run with an appropriate non-root UID/GID. Share one persistent local
+  directory for the SQLite database, sidecars and endpoint lock. Test
+  concurrent startup and a lost reply across container recreation. A PID
+  in one container cannot establish sender liveness in another. Prove that
+  the owner and recovery checks work across PID namespaces or reject
+  unsupported sharing modes explicitly. Never clear a pending operation
+  on container exit or change its identity to avoid a conflict.
+
+**Exit** · From a clean Linux host with no Python tooling, use a documented
+Docker-only command to build and a client configuration to run the default
+profile. Verify all five tools are discoverable, state survives restart,
+and ambiguous writes cannot be repeated. Prove the tests use temporary
+data and no real editor. Record limitations for V08. A prebuilt registry
+image, version tags and publication require a separate release decision.
 
 ## Live acceptance for stage 1
 

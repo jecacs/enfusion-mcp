@@ -1,23 +1,22 @@
 # Bridge installation and live validation
 
-The bridge is staged source. The Python server does not install it, start
-Workbench, or enable world mutation. Choose the addon you want to use and review
-the destination and files before installation. If an assistant performs the
-copy, authorize that concrete installation; no special confirmation phrase is
-required.
+The experimental v2 bridge ships as three Enforce source files. Start with
+the [offline checks](../README.md#1-install-from-a-source-checkout).
+For editor testing, use a disposable copy of a known addon. The server
+never installs these files or starts Workbench. A successful script build
+still leaves vegetation creation disabled in the default profile.
 
 ## Destination and file scope
 
-Install under your addon's `Scripts/WorkbenchGame/EnfusionMCP/` directory. For
-`ENFUSION_PROJECT_HOST_PATH=/path/to/addon`, the destination is:
+Install under your addon's `Scripts/WorkbenchGame/EnfusionMCP/` directory.
+The destination relative to the configured project root is
 
 ```text
-/path/to/addon/Scripts/WorkbenchGame/EnfusionMCP
+<ENFUSION_PROJECT_HOST_PATH>/Scripts/WorkbenchGame/EnfusionMCP
 ```
 
-`/path/to/addon` is a placeholder. Use the active addon directory whose
-engine-facing path resolves through your configured Proton prefix. The source
-and destination manifest contains only:
+Use the addon directory whose engine-facing path resolves through your
+configured Proton prefix. Copy only the three files listed here.
 
 ```text
 bridge/Scripts/WorkbenchGame/EnfusionMCP/EnfusionMCP_GetContext.c
@@ -45,27 +44,33 @@ calculate new hashes from the source revision you intend to install.
    decisions before copying.
 4. Copy only the three listed handlers. Record the installation timestamp and
    installed hashes, and verify that every installed hash matches its source.
-5. Manually restart Tools through Steam/Proton and enable NET API. The server
-   does not launch or restart these applications.
+5. Manually restart Tools through Steam/Proton. In Workbench, open
+   **Workbench → Options → Workbench settings** and select **Enable net API**.
+   Bohemia's [Workbench setup instructions](https://community.bistudio.com/wiki/Arma_Reforger%3AEnfusion_Blender_Tools)
+   show the option. Use a trusted local machine.
 6. Configure the Python server with the matching host/engine addon paths,
    Proton prefix, and exact `ENFUSION_ALLOWED_WORLD`. All cooperating MCP clients
    must share one canonical state directory outside the addon and prefix.
 
 ## First live validation
 
-The first checks are read-only:
+Run these checks without editing the world.
 
-1. `IsWorkbenchRunning`;
-2. `IsWorldEditorRunning`;
-3. `ValidateScripts` with `Configuration=WORKBENCH`;
-4. `EnfusionMCP_GetContext`.
+1. Open the intended world. In the MCP client, call `workbench_status` with
+   `{}`. It uses `IsWorkbenchRunning` and `IsWorldEditorRunning`. Check each
+   module's running and script compilation flags. A missing flag is unknown.
+2. In [Script Editor](https://community.bistudio.com/wiki/Arma_Reforger%3AScript_Editor),
+   use **Build → Validate Scripts**. Validate the `WORKBENCH` configuration.
+   A separate integration harness may use the built-in [`ValidateScripts`
+   NET API call](https://community.bistudio.com/wikidata/external-data/arma-reforger/EnfusionScriptAPIPublic/Page_NetApi.html).
+   There is no public MCP tool for script validation. Stop on any error.
+3. Call `world_context` with `{}`. It uses `EnfusionMCP_GetContext`.
+   Verify `bridge_compatible` and `project_verified`, then compare the world,
+   subscene, active layer and selected Shape with the editor. The world
+   resource must match `ENFUSION_ALLOWED_WORLD` exactly.
 
-These are Workbench NET API checks, not additional public MCP tools. The five
-public tools are documented in the [README](../README.md). Perform script
-validation in Workbench or through a separately reviewed deployment procedure.
-Any script validation error stops the workflow. Check that the reported world
-resource exactly matches `ENFUSION_ALLOWED_WORLD`; the setting is required and
-has no project-specific default.
+These are initial checks. [V08](DEV_PLAN.md#v08) describes the remaining
+integration tests, including decoder precision and two copies of an addon.
 
 ## Requirements before live plan/apply
 

@@ -1,15 +1,16 @@
-# Claude STDIO client configuration
+# Claude Code STDIO client configuration
 
-Current Anthropic documentation describes project-scoped `.mcp.json` servers
-with `command`, `args`, and `env`, and asks the user to approve project servers.
-See [Claude Code MCP](https://docs.anthropic.com/en/docs/claude-code/mcp).
+Add the server to `.mcp.json` at your Claude Code project's root. Review and
+approve the server when prompted in interactive Claude Code. Keep
+machine-specific paths out of version control. If the project shares its
+`.mcp.json` in version control, register your entry with local scope via
+`claude mcp add-json --scope local` using the inner server object. See
+[Claude Code MCP setup](https://code.claude.com/docs/en/mcp#project-scope).
 
-Replace every `/path/to/...` value and `C:\path\to\addon` with your actual
-deployment paths. The host and engine addon paths must resolve to the same
-directory through the configured Proton prefix. `$myaddon:world.ent` is an
-example: set `ENFUSION_ALLOWED_WORLD` to the exact resource name of your world.
-Server startup validates these paths; complete the
-[bridge setup](BRIDGE_INSTALLATION_PLAN.md) before using Workbench tools.
+Use the absolute path to the executable installed in your checkout. Replace
+the example paths and `$myaddon:world.ent` with your own paths and exact world
+resource name. The host and engine addon paths must resolve to the same
+directory. See [Linux and Proton path mapping](LINUX_PROTON.md#configure-the-prefix-and-addon).
 
 ```json
 {
@@ -24,7 +25,7 @@ Server startup validates these paths; complete the
         "ENFUSION_PROTON_PREFIX": "/path/to/proton-prefix",
         "ENFUSION_WORKBENCH_HOST": "127.0.0.1",
         "ENFUSION_WORKBENCH_PORT": "5775",
-        "ENFUSION_PROJECT_HOST_PATH": "/path/to/addon",
+        "ENFUSION_PROJECT_HOST_PATH": "/path/to/proton-prefix/drive_c/path/to/addon",
         "ENFUSION_PROJECT_ENGINE_PATH": "C:\\path\\to\\addon",
         "ENFUSION_ALLOWED_WORLD": "$myaddon:world.ent",
         "ENFUSION_SAFE_MODE": "1",
@@ -35,11 +36,22 @@ Server startup validates these paths; complete the
 }
 ```
 
-Do not use `--dangerously-skip-permissions`. Configure Claude's local permission
-policy so `vegetation_apply` requires user approval for the exact reviewed
-plan. `vegetation_plan` writes an immutable record to the local ledger.
-Follow the [first apply and recovery workflow](CLIENT_CONFIG_GENERIC.md#first-apply-and-recovery),
-including retaining the plan ID and UUID after the client disconnects.
+Use interactive permissions. Merge the `ask` entries below into
+`.claude/settings.local.json` so the client prompts for both plan storage and
+apply. Approve apply only for the exact plan you reviewed. See
+[Claude Code permissions](https://code.claude.com/docs/en/permissions#mcp).
 
-The path is pinned to the locally built executable; there is no `npx`/registry
-resolution and no model-vendor code inside the server.
+```json
+{
+  "permissions": {
+    "ask": [
+      "mcp__enfusion-mcp__vegetation_plan",
+      "mcp__enfusion-mcp__vegetation_apply"
+    ]
+  }
+}
+```
+
+Open `/mcp` in Claude Code to check that `enfusion-mcp` is connected. Follow the
+[connection checks](CLIENT_CONFIG_GENERIC.md#check-the-connection)
+and [first apply and recovery workflow](CLIENT_CONFIG_GENERIC.md#first-apply-and-recovery).

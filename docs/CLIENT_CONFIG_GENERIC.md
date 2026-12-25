@@ -1,17 +1,18 @@
 # Generic STDIO client configuration
 
-An MCP host should launch the audited local executable directly. It must not
-resolve an npm/PyPI package, use a shell command string, or start Workbench.
+Configure your MCP host to launch the installed `enfusion-mcp` executable
+directly as a local STDIO process. Pass the executable, arguments and
+environment as separate values. The local catalog check works with Workbench
+closed. For editor integration the server uses the NET API at `127.0.0.1:5775`.
 
-Replace every `/path/to/...` value and `C:\path\to\addon` with your actual
-deployment paths. The host and engine addon paths must resolve to the same
-directory through the configured Proton prefix. `$myaddon:world.ent` is an
-example: set the required `ENFUSION_ALLOWED_WORLD` to your world's exact resource
-name. Server startup validates these paths; complete the
-[bridge setup](BRIDGE_INSTALLATION_PLAN.md) before using Workbench tools.
+Replace the example paths and `$myaddon:world.ent` with your installation paths
+and the exact world resource name. The host and engine addon paths must point
+to the same directory through the configured Proton prefix. The example uses
+`C:` mapped to the prefix's `drive_c` directory. Pass all ten `ENFUSION_*`
+values in the process environment. The server does not read `.env` files.
+See [Linux and Proton path mapping](LINUX_PROTON.md#configure-the-prefix-and-addon).
 
-Many hosts accept the following standard-shaped JSON (consult the host's own
-schema for its outer key):
+Use the process settings below with your client's configuration format.
 
 ```json
 {
@@ -25,7 +26,7 @@ schema for its outer key):
         "ENFUSION_PROTON_PREFIX": "/path/to/proton-prefix",
         "ENFUSION_WORKBENCH_HOST": "127.0.0.1",
         "ENFUSION_WORKBENCH_PORT": "5775",
-        "ENFUSION_PROJECT_HOST_PATH": "/path/to/addon",
+        "ENFUSION_PROJECT_HOST_PATH": "/path/to/proton-prefix/drive_c/path/to/addon",
         "ENFUSION_PROJECT_ENGINE_PATH": "C:\\path\\to\\addon",
         "ENFUSION_ALLOWED_WORLD": "$myaddon:world.ent",
         "ENFUSION_SAFE_MODE": "1",
@@ -36,48 +37,65 @@ schema for its outer key):
 }
 ```
 
-Every independent process must use the exact same absolute state path to share
-operation identity and the mutation lock. The state directory may initially be
-absent; the server creates it with private permissions. Its parent must exist.
-Keep it outside the addon directory and Proton prefix. The `.state` path below
-the server checkout is suitable when that checkout is separate from both.
+Use the same canonical, absolute `ENFUSION_STATE_DIR` on a local Linux
+filesystem for every process that connects to this Workbench endpoint, even
+when they target different worlds. Keep it outside the addon and Proton
+prefix. Its parent directory must exist. The server creates a missing state
+directory with private permissions (`0700`). See [shared state](MULTI_AGENT.md#coordination-invariant).
 
-Apply the local read policy to `workbench_status`, `world_context`, and
-`vegetation_catalog`. Configure `vegetation_plan` as an additive write to the
-local ledger and prompt explicitly for `vegetation_apply`. The server enforces
-validation, ledger, and locking independently of the client's approval policy.
+## Check the connection
+
+1. Call `vegetation_catalog` with `{}` to check the connection to the server.
+   The default catalog has no entries. Both `production_ready` and
+   `create_enabled` are false.
+2. To evaluate the editor integration, follow the
+   [bridge installation guide](BRIDGE_INSTALLATION_PLAN.md) on a disposable
+   addon and start Workbench manually through Steam and Proton.
+3. Call `workbench_status` to check reachability and read the module running
+   and script compilation flags. An `ok` result means the probes succeeded.
+   A `null` flag means Workbench did not report that value.
+4. Call `world_context` to check `bridge_compatible` and `project_verified`
+   for the open world. Check `plan_blocker` even when context is available.
+   See the [requirements for live planning and apply](BRIDGE_INSTALLATION_PLAN.md#requirements-before-live-planapply).
+
+Treat `workbench_status`, `world_context` and `vegetation_catalog` as read-only
+tools in the client. Treat `vegetation_plan` as a write to the local ledger and
+require user approval for `vegetation_apply`. The server enforces its own
+validation and shared-state checks.
 
 ## First apply and recovery
 
-1. Call `vegetation_plan` and review the exact stored placements and actual
-   accepted count, including any partial fill. Planning reads Workbench and
-   adds an immutable plan to the shared ledger.
-2. Obtain user approval for that exact plan. Call `vegetation_apply` with its
-   `plan_id` and a new UUID `idempotency_key`. Keep both values. Apply can edit
-   the unsaved world as one Undo batch. The user saves the world manually.
-3. If a durable operation has an unresolved post-send outcome, call
-   `vegetation_apply` directly with the original plan ID and key to reconcile.
-   The original Shape can be deselected. Skip planning and generating a new
-   key during recovery.
+1. On a validated build with the required catalog, call `vegetation_plan`
+   and review the exact placements and accepted count, including any partial
+   fill. Check the stored plan's expiry, `review.eligibility_code` and
+   `review.next_action`. Planning reads Workbench and records an immutable
+   plan in the shared ledger.
+2. For an eligible first apply, obtain approval for that exact plan and call
+   `vegetation_apply` with its `plan_id` and a new UUID `idempotency_key`. Keep
+   both values. Inspect the result in Workbench and save manually if desired.
+   The editor batch is designed for one Undo, which still needs live validation.
 
-If the MCP reply is missing and it is unclear whether a send occurred, use
-[local maintenance inspection](MAINTENANCE.md#inspect-an-operation) with both
-original identifiers before retrying. Read `error` alongside the durable state
-when a reply is available. `PRE_SEND_FAILED` can represent a proven unsent
-request or a proven effect-free bridge rejection. After resolving the reported
-cause, an explicit same-key call on an eligible `PLANNED` or `PRE_SEND_FAILED`
-plan can send a create.
+For a confirmed unresolved post-send outcome, call `vegetation_apply` with
+the original plan ID and key to reconcile. The original Shape can be deselected.
+Keep the original ledger and use the matching server and bridge builds.
+
+If the reply is missing or contradictory, inspect the original binding with
+both identifiers before retrying. Read `error` alongside any returned state.
+`PRE_SEND_FAILED` can represent a proven unsent request or a proven effect-free
+bridge rejection. After resolving the reported cause, a same-key call on an
+eligible `PLANNED` or `PRE_SEND_FAILED` plan can send a create. If the original
+ledger cannot confirm that a retry will only reconcile, stop and preserve the
+evidence. Keep the original plan and key for recovery. See
+[ledger inspection](MAINTENANCE.md#inspect-an-operation) and
+[durable operation semantics](MULTI_AGENT.md#durable-operation-semantics).
 
 A malformed tool request or unknown tool name returns a JSON-RPC error. A
 known tool's invalid arguments return a tool result with `isError=true` and
 diagnostic text. See the [MCP tools contract](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#error-handling).
 
-If exporting the world resource in a shell for diagnostics, quote the dollar
-sign, for example:
+Use single quotes to preserve the dollar sign if you export the world resource
+in a shell for diagnostics.
 
 ```console
 export ENFUSION_ALLOWED_WORLD='$myaddon:world.ent'
 ```
-
-The server itself never reads `.env`; configuration must be passed explicitly
-by the host.

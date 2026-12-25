@@ -1,15 +1,13 @@
-# Local/self-hosted agent host
+# Local and self-hosted MCP client configuration
 
-The server does not call a model and does not care which model an orchestration
-host uses. A local host only needs a standard MCP STDIO client and an explicit
-process specification.
+Use an MCP client with STDIO support to launch the server on the Linux machine
+running Workbench through Proton. The MCP host can use any model. The server
+requires no model credentials.
 
-Replace every `/path/to/...` value and `C:\path\to\addon` with your actual
-deployment paths. The host and engine addon paths must resolve to the same
-directory through the configured Proton prefix. `$myaddon:world.ent` is an
-example: set `ENFUSION_ALLOWED_WORLD` to the exact resource name of your world.
-Server startup validates these paths; complete the
-[bridge setup](BRIDGE_INSTALLATION_PLAN.md) before using Workbench tools.
+Use the absolute path to the executable installed in your checkout. Replace
+the example paths and `$myaddon:world.ent` with your own paths and exact world
+resource name. The host and engine addon paths must resolve to the same
+directory. See [Linux and Proton path mapping](LINUX_PROTON.md#configure-the-prefix-and-addon).
 
 ```json
 {
@@ -23,27 +21,27 @@ Server startup validates these paths; complete the
     "ENFUSION_PROTON_PREFIX": "/path/to/proton-prefix",
     "ENFUSION_WORKBENCH_HOST": "127.0.0.1",
     "ENFUSION_WORKBENCH_PORT": "5775",
-    "ENFUSION_PROJECT_HOST_PATH": "/path/to/addon",
+    "ENFUSION_PROJECT_HOST_PATH": "/path/to/proton-prefix/drive_c/path/to/addon",
     "ENFUSION_PROJECT_ENGINE_PATH": "C:\\path\\to\\addon",
     "ENFUSION_ALLOWED_WORLD": "$myaddon:world.ent",
     "ENFUSION_SAFE_MODE": "1",
     "ENFUSION_STATE_DIR": "/path/to/enfusion-mcp/.state"
   },
   "approval": {
+    "vegetation_plan": "prompt",
     "vegetation_apply": "prompt"
   }
 }
 ```
 
-The outer `transport` and `approval` keys are illustrative because host schemas
-vary. The process `command`/`args`/`env` values are the portable core. A host
-must not combine them into a shell string.
+Adapt `name`, `transport` and `approval` to your client's configuration
+format. Pass `command`, `args` and `env` directly to the process launcher.
+Keep the original plan ID and UUID available after the client disconnects.
 
-Multiple local agents may launch separate processes. They must all use the same
-canonical state directory and target configuration. Model name, prompt, agent
-name, and MCP client/session metadata never participate in authorization or
-operation identity.
+Every client that connects to the same Workbench endpoint must use the same
+canonical state directory. Use matching project, world, catalog and bridge
+configuration when clients work on the same operation. See
+[shared state](MULTI_AGENT.md#coordination-invariant).
 
-Keep the plan ID and UUID available to the next client process. Follow the
-[first apply and recovery workflow](CLIENT_CONFIG_GENERIC.md#first-apply-and-recovery)
-when approving the reviewed plan or recovering a lost response.
+Follow the [connection checks](CLIENT_CONFIG_GENERIC.md#check-the-connection)
+and [first apply and recovery workflow](CLIENT_CONFIG_GENERIC.md#first-apply-and-recovery).

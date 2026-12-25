@@ -2,9 +2,10 @@
 
 Historical audit dated 2026-09-05 of reference commit
 `0acfa884228477043c6b4c2b8c7f0c270d648398`. Findings and source line references
-below apply to that revision, not to the current upstream. The reference
-working tree was clean before and after inspection; no npm install, build,
-test, formatter, or audit command was run there.
+below apply to that revision. The reference working tree was clean before and
+after inspection. The audit used source review alone. See the
+[project history](README.md#project-history) for the Python implementation's
+checkpoints and later revisions.
 
 Provenance was checked using `package.json:45-50`, `README.md:183-185`, and
 commit authorship, identifying
@@ -29,13 +30,12 @@ license was at `LICENSE:1-20` and named copyright (c) 2025
   Node toolchain dependencies. `package.json:3` says version 0.12.0 while
   `package-lock.json:2-9` still says 0.7.0.
 
-The following values are historical operator-reported results, not a
-new run: at this same reference commit a prior `npm ci` reportedly installed
-173 packages and audited 174 after a network retry; npm summarized 16 findings
-(2 low, 1 moderate, 12 high, 1 critical); `npm run build` reportedly exited 0;
+The operator reported that a prior `npm ci` on this commit installed 173
+packages and audited 174 after a network retry. npm summarized 16 findings
+(2 low, 1 moderate, 12 high, 1 critical). `npm run build` reportedly exited 0.
 `npm test` was interrupted with exit 130 after local TCP tests saw sandbox
-`EPERM`; separate production/full audits were not completed. This audit did not
-attempt to reproduce those results.
+`EPERM`. Separate production and full audits were not completed. The
+source-only audit took those results as reported.
 
 ## Source-verified interoperability findings
 
@@ -47,8 +47,8 @@ path defaults to Windows (`src/config.ts:32-38`), executable discovery looks for
 client directly calls `spawn(exePath, ...)` (`src/workbench/client.ts:532-560`).
 No Proton, app ID 1874910, compatdata, or dosdevices support was found. Host,
 Wine, engine, and resource paths are all plain strings (`src/config.ts:7-29`).
-The prompt's phrase "search Windows PE" is too strong: source checks an `.exe`
-filename/existence, not a PE signature.
+Executable discovery checks the `.exe` filename and file existence. The source
+contains no PE signature check.
 
 ### Entity creation contract
 
@@ -104,10 +104,10 @@ Confirmed decoder defects:
   at `client.ts:892-896` is not recorded, so mutation has no unknown-outcome
   semantics.
 
-One prompt allegation needed correction: TCP fragmentation is not known to
-break this client. It accumulates `data` chunks and concatenates them after
-`end` (`client.ts:798-834`). What is missing is incremental exact-read framing,
-strict final consumption, and dedicated fragmentation/fault coverage.
+The client accumulates TCP `data` chunks and concatenates them after `end`
+(`client.ts:798-834`). The source audit found no evidence that fragmentation
+breaks the client. It found missing incremental exact-read framing, strict
+final consumption, and dedicated fragmentation and fault coverage.
 
 ### Broad mutation and automatic installation
 

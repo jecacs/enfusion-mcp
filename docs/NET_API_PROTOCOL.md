@@ -47,7 +47,7 @@ literal. `Ok` is retained as an upstream compatibility assumption until a later
 permissioned live capture confirms it.
 
 The documented `BringModuleWindowToFront` response has no body and is the only
-V1 endpoint whose empty second string maps to `None`. Other empty responses fail
+NET API endpoint whose empty second string maps to `None`. Other empty responses fail
 closed. This server does not expose that built-in as an MCP tool.
 
 ## Connections and timeout phases

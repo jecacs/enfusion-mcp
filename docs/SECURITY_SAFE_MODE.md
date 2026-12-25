@@ -1,6 +1,6 @@
 # Safe mode security contract
 
-V1 supports only `ENFUSION_SAFE_MODE=1`. Any missing, unknown, contradictory,
+The server supports only `ENFUSION_SAFE_MODE=1`. Any missing, unknown, contradictory,
 or unsafe configuration prevents the STDIO server from starting.
 
 ## Server guarantees

@@ -20,14 +20,11 @@ CLI dependencies and its Inspector workflow uses `npx`; neither is required by
 this server. Direct Pydantic use is declared and pinned separately. The full
 transitive graph is fixed in `uv.lock`.
 
-The current MCP revision, 2026-07-28, uses `server/discover` and per-request
-metadata rather than requiring initialize/session state. SDK v2 also serves
-legacy initialize-based clients. Therefore compatibility tests cover both
-modern discovery and legacy initialize instead of treating one legacy handshake
-as the whole protocol.
+The [STDIO contract tests](../tests/test_stdio_blackbox.py) cover two MCP
+lifecycles with the pinned SDK. Protocol revision 2026-07-28 uses
+`server/discover` and per-request metadata. The 2025-11-25 compatibility
+tests use the legacy `initialize` handshake.
 
-Even plain `mcp` currently carries HTTP/OAuth packages such as Starlette,
-Uvicorn, HTTPX, SSE, JWT, and crypto as mandatory upstream dependencies. The
-application does not import or expose those transports; version 1 explicitly
-invokes STDIO only. This larger dependency tree is a known cost of using the
-official stable SDK, not an application HTTP server.
+The locked dependency tree includes HTTP and OAuth packages brought in
+by the SDK. The [server entry point](../src/enfusion_mcp/cli.py) uses STDIO
+only. No HTTP service is started.

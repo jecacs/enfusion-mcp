@@ -1,9 +1,9 @@
 # Checkpoint A evidence
 
 Historical scaffold report, completed on 2026-09-05. These results describe
-that checkpoint, not the current revision. Local paths and package identifiers
-are generalized for public documentation. No active addon or Proton prefix was
-read, and Steam/Workbench and NET API were not used.
+Checkpoint A. See the [project history](README.md#project-history) for later
+revisions. The checkpoint used source inspection and Python checks without
+accessing an active addon, a Proton prefix, Workbench, Steam, or NET API.
 
 ## Initial Git evidence
 
@@ -40,6 +40,8 @@ audits were rerun.
 
 ## Final exact command results
 
+Temporary audit export paths appear as placeholders.
+
 ```text
 uv lock --upgrade-package pytest
   Resolved 88 packages
@@ -70,20 +72,19 @@ uv run twine check dist/*
 
 production export: uv export --frozen --no-dev --no-emit-project ...
   exit 0; 30 locked third-party requirement entries
-pip-audit --requirement /tmp/enfusion-mcp-prod.txt
+pip-audit --requirement <production-export>
   exit 0; No known vulnerabilities found
 
 full export: uv export --frozen --all-groups --no-emit-project ...
   exit 0; 87 locked third-party requirement entries
-pip-audit --requirement /tmp/enfusion-mcp-full.txt
+pip-audit --requirement <full-export>
   exit 0; No known vulnerabilities found
 
 git diff --check
   exit 0; no whitespace errors
 ```
 
-The absolute audit export files live in `/tmp` and are not project artifacts.
-The reproducible source of dependency versions and hashes is `uv.lock`.
+The audit inputs were temporary files exported from the checkpoint's `uv.lock`.
 
 ## Scope/evidence status
 

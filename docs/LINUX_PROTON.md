@@ -1,64 +1,54 @@
 # Native Linux and Proton boundary
 
-The Python process runs natively on Linux. Arma Reforger Tools/Workbench remains
-a Windows executable managed manually by Steam with Proton Experimental. V1 has
-no launcher code.
+Run the Python server natively on Linux and start Arma Reforger Tools manually
+through Steam with Proton. The server connects to the Workbench NET API on the
+same machine at `127.0.0.1:5775`.
 
-Fixed transport/platform values:
+## Configure the prefix and addon
 
-```text
-Steam game app ID: 1874880
-Steam Tools app ID: 1874910
-Workbench NET API: 127.0.0.1:5775
-platform mode: native-linux-proton
-```
+Set `ENFUSION_PLATFORM_MODE` to `native-linux-proton` and
+`ENFUSION_STEAM_TOOLS_APP_ID` to `1874910`. Steam normally keeps Proton
+prefixes under `steamapps/compatdata/<app-id>/pfx` in a Steam library. Use
+the existing prefix for Tools. See [Valve's Proton FAQ](https://github.com/ValveSoftware/Proton/wiki/Proton-FAQ#how-does-proton-manage-wine-prefixes).
 
-The runtime requires explicit environment variables for Proton prefix, active
-host project directory, its engine-facing Wine path, allowed world, and shared
-state. No default path or world silently selects a project. Set
-`ENFUSION_ALLOWED_WORLD` to the exact resource name reported by Workbench, for
-example `$myaddon:world.ent`, replacing the example addon ID and resource path.
-The project ID and GUID belong to your addon; they are not fixed by this server.
+The host and engine addon paths must resolve to the same directory through
+the prefix's `dosdevices` mappings. This example assumes that
+`/path/to/proton-prefix/dosdevices/c:` points to `../drive_c`. Replace the
+paths and resource name with your installation values.
 
-## Four non-interchangeable path kinds
+| Setting | Example value |
+| --- | --- |
+| `ENFUSION_PROTON_PREFIX` | `/path/to/proton-prefix` |
+| `ENFUSION_PROJECT_HOST_PATH` | `/path/to/proton-prefix/drive_c/path/to/addon` |
+| `ENFUSION_PROJECT_ENGINE_PATH` | `C:\path\to\addon` |
+| `ENFUSION_ALLOWED_WORLD` | `$myaddon:world.ent` |
+| `ENFUSION_STATE_DIR` | `/path/to/enfusion-mcp/.state` |
 
-- `HostPath`: an absolute native POSIX path.
-- `WinePath`: an absolute drive path resolved through `dosdevices`.
-- `EnginePath`: a Windows-shaped value for engine-facing configuration,
-  nominally distinct from `WinePath`.
-- `ResourceName`: `$project:path` or `{16HEX}path`; never a filesystem path.
+Use canonical absolute paths for the prefix, host addon directory and shared
+state. The state directory's parent must exist, and the directory must be
+outside both the prefix and addon. See the [complete environment settings](../README.md#2-configure-your-addon-and-world).
 
-Mappings are discovered from symlinks in `<prefix>/dosdevices`. Host-to-Wine
-chooses the longest matching canonical root. Wine-to-host strictly parses the
-drive, resolves the real symlink, and proves project containment. Unknown or
-broken drives, UNC/device paths, NUL, traversal, mixed separators, symlink
-escapes, and project-root escapes are rejected.
+## Path and resource checks
 
-Example only:
+The server reads drive mappings from symlinks in the prefix's `dosdevices`
+directory. It accepts a configured drive path that resolves to the addon
+directory. When multiple drives can reach the same addon, it uses the most
+specific matching drive root to choose the stored spelling. Equivalent drive
+aliases share the same target identity.
 
-```text
-/home/user/My Map/file.c
-Z:\home\user\My Map\file.c
-```
+Use an absolute drive path with backslashes for the engine addon path. The
+server rejects unknown or broken drive mappings, UNC or device paths, invalid
+Windows path components, traversal, and paths that escape the drive root or
+the configured addon.
 
-Additional Steam drive letters are supported; `C:` and `Z:` are not hardcoded
-as the only possibilities.
+Set `ENFUSION_ALLOWED_WORLD` to the exact resource name reported by Workbench.
+An Enfusion resource name is `$project:path` or `{16HEX}path`, with a relative
+resource path and a total length of up to 512 characters. Keep its exact
+prefix and spelling.
 
-An alternate drive spelling is accepted at startup only if it resolves to
-the configured project. The server stores its preferred spelling so that
-equivalent aliases share a target digest. Reject trailing dots or spaces,
-reserved device components and invalid Windows characters. World resource
-names are limited to 512 characters.
-
-For the observed world, the v2 bridge must resolve the qualified resource
-to a drive path. Python maps that observation back to an existing regular
-file at the exact resource suffix under the canonical project. The observed
-path cannot traverse a symlink below the drive root. If a target build does
-not expose an unambiguous owning file, keep that project unverified.
-
-## Development boundary
-
-Tests create synthetic prefixes and `dosdevices` symlinks under pytest temporary
-directories. They do not read a real Proton prefix or addon, launch Workbench,
-or connect to port 5775. Real mapping inspection and Workbench checks are part
-of deployment validation.
+During `world_context`, the bridge must resolve the open world to a drive
+path. The server maps it to the existing regular file at that resource's
+relative path inside the configured addon. It rejects symlink aliases below
+the drive root when verifying the observed file. If Workbench cannot report
+an unambiguous owning file, the project cannot be verified. See
+[first live validation](BRIDGE_INSTALLATION_PLAN.md#first-live-validation).

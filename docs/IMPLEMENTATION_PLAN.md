@@ -1,9 +1,10 @@
 # Historical implementation plan
 
-This plan records the initial A–C development sequence. Resume from
-[HANDOFF.md](HANDOFF.md) and follow the current [development plan](DEV_PLAN.md).
-For setup, use
-[BRIDGE_INSTALLATION_PLAN.md](BRIDGE_INSTALLATION_PLAN.md).
+This plan records the initial A–C development sequence. The
+[project history](README.md#project-history) links to the evidence from those
+checkpoints and later revisions. For current work, use the
+[development plan](DEV_PLAN.md) and [engineering handoff](HANDOFF.md). For setup, use the
+[bridge installation guide](BRIDGE_INSTALLATION_PLAN.md).
 
 ## Checkpoint A — reference and boundary
 

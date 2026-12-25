@@ -20,7 +20,7 @@ If clients use different state directories, they are different coordination
 domains. The server cannot manufacture a cross-process guarantee across them.
 NFS and other remote filesystems are unsupported for SQLite + `flock`.
 
-V1 treats the parent of the explicitly configured `ENFUSION_STATE_DIR` as an
+The server treats the parent of the configured `ENFUSION_STATE_DIR` as an
 operator-trusted storage root. Ledger checks then protect the state leaf against
 symlink/type/ownership/mode escapes; they do not independently decide which
 global directory the operator may authorize. Shipped client examples use the

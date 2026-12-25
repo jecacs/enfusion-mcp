@@ -1,10 +1,10 @@
 # Checkpoint B evidence
 
-Historical report for the safe platform/protocol/MCP checkpoint. Its test
-counts and command results describe that revision; paths and package identifiers
-are generalized for public documentation. No test or command read an active
-addon or real Proton prefix, started Steam/Workbench, probed port 5775, or
-called a live NET API.
+Historical report for the safe platform, protocol and MCP checkpoint at
+`321f58d`. Its test counts and command results describe that revision. See
+the [project history](README.md#project-history) for later revisions. No test
+or command read an active addon or real Proton prefix, started Steam or
+Workbench, probed port 5775, or called a live NET API.
 
 ## Implemented
 
@@ -26,11 +26,11 @@ called a live NET API.
 - an explicit empty/unverified production catalog, so premature planning and
   apply fail closed.
 
-Review found and tests now cover several non-obvious hazards: coercive SDK
-argument parsing, ignored extra args, UUID spelling normalization, mutable
-catalog entries, unsafe direct `ServerConfig` construction, mutation endpoint
-misclassification, unexpected post-send exceptions, hanging writer teardown,
-nested lost error payload, inaccurate reachability, and trailing stdout.
+The checkpoint tests covered coercive SDK argument parsing, ignored extra
+args, UUID spelling normalization, mutable catalog entries, unsafe direct
+`ServerConfig` construction, mutation endpoint misclassification, unexpected
+post-send exceptions, hanging writer teardown, nested lost error payload,
+inaccurate reachability, and trailing stdout.
 
 ## Test breakdown
 
@@ -43,11 +43,13 @@ MCP/catalog/service/CLI/STDIO tests:                27
 total:                                             198
 ```
 
-The full run required the product's network-sandbox exception because fake TCP
-tests bind `127.0.0.1:0` and AnyIO uses an internal local socketpair. Test code
-asserts OS-assigned ports or performs no TCP call; it never uses 5775.
+The full run needed local socket support. Fake TCP tests bind `127.0.0.1:0`,
+and AnyIO uses an internal local socketpair. Test code asserts OS-assigned
+ports or performs no TCP call.
 
 ## Exact final command results
+
+Temporary audit export paths appear as placeholders.
 
 ```text
 uv run ruff format --check .
@@ -70,10 +72,10 @@ uv build
 uv run twine check dist/*
   exit 0; wheel PASSED; sdist PASSED
 
-pip-audit --requirement /tmp/enfusion-mcp-prod.txt
+pip-audit --requirement <production-export>
   exit 0; No known vulnerabilities found
 
-pip-audit --requirement /tmp/enfusion-mcp-full.txt
+pip-audit --requirement <full-export>
   exit 0; No known vulnerabilities found
 
 git diff --check
@@ -82,15 +84,17 @@ git diff --check
 
 ## Evidence limits
 
-All runtime properties above are `PYTHON_SIMULATED`; the upstream/source
-observations are `STATIC_VERIFIED`. Staged Enforce handlers, planner/apply
-coordinator, and Python↔Enforce contract arrive in Checkpoint C. Enforce
-compilation, editor transform persistence, reconciliation, and one-step Undo
-remain `UNVERIFIED_LIVE` until the later permissioned stages.
+The checkpoint's runtime evidence is `PYTHON_SIMULATED` and the upstream
+source observations are `STATIC_VERIFIED`. [Checkpoint C](CHECKPOINT_C.md)
+added the staged Enforce handlers, planner/apply coordinator, and
+Python↔Enforce contract. Enforce compilation, editor transform persistence,
+reconciliation, and one-step Undo remain `UNVERIFIED_LIVE`.
 
-Configuration accepts an operator-chosen absolute state path and blocks the
-active project/Proton prefix. The ledger treats its parent as operator-trusted
-and secures the leaf; deployment examples pin it to this repo's `.state`.
+The checkpoint accepted an operator-chosen absolute state path outside the
+active project and Proton prefix. The ledger treated its parent as
+operator-trusted and secured the leaf. The deployment examples then used the
+repository's `.state` directory. See the [current configuration guide](CLIENT_CONFIG_GENERIC.md)
+for the state directory settings.
 
 Because safe config fixes production port 5775, no black-box test weakens config
 to point the CLI at a random fake port. Instead the composed boundary is proven

@@ -2,16 +2,15 @@
 
 Historical report for the original pre-install artifact at `1a633cb`.
 An independent review subsequently found logic defects and incomplete scale
-support. Its original test results and manifest below are retained as historical
-evidence, not current readiness or installation approval. See
-[REVIEW_FIXES.md](REVIEW_FIXES.md) for the subsequent corrective revision and
-[ENFORCE_BRIDGE.md](ENFORCE_BRIDGE.md) for current verification limits. Paths
-and package identifiers are generalized for public documentation.
+support. The test results and manifest below describe the original artifact.
+See the [independent review corrections](REVIEW_FIXES.md) and
+[project history](README.md#project-history) for later revisions, and the
+[current bridge contract](ENFORCE_BRIDGE.md) for verification limits.
 
 Checkpoint C was completed on 2026-09-06 on branch
 `feature/python-linux-proton-safe-vegetation`. The original repository baseline
-is `9e46b6e51819764acb4e6d08c2838af3895e49ff` (`main`). The implementation
-stops here before bridge installation or any live Workbench access.
+is `9e46b6e51819764acb4e6d08c2838af3895e49ff` (`main`). The checkpoint
+stopped before bridge installation or any live Workbench access.
 
 ## Delivered boundary
 
@@ -29,24 +28,23 @@ stops here before bridge installation or any live Workbench access.
 - a deliberately empty production vegetation catalog and independent
   `MUTATION_IMPLEMENTATION_VALIDATED=false` handler gate.
 
-The last two points are intentional. This artifact is suitable for static and
-fake-process verification, not live mutation. The original prompt's assumption
-that an empty/unproven catalog can immediately produce an 8–12-object live plan
-was corrected in `PROMPT_REVIEW.md` and `BRIDGE_INSTALLATION_PLAN.md`.
+The empty catalog and disabled create gate limited this artifact to static
+and simulated verification. A live 8–12-object plan requires verified resources,
+as recorded in the [design decisions](PROMPT_REVIEW.md) and the
+[current qualification sequence](BRIDGE_INSTALLATION_PLAN.md#requirements-before-live-planapply).
 
 ## Exact code/handler verification results
 
-All commands ran from the new repository before this evidence file was added.
-TCP tests used only test-owned fake listeners on ephemeral loopback ports; no
-command probed `127.0.0.1:5775`. The post-documentation build is repeated and
-reported in the external handoff because an sdist cannot contain a stable hash
-of itself inside this report.
+The commands ran before this evidence file was added. TCP tests used only
+test-owned fake listeners on ephemeral loopback ports. The build hashes below
+identify the artifacts built before this report. Temporary paths appear as
+placeholders.
 
 ```text
 git diff --check
 exit 0; no output
 
-UV_CACHE_DIR=/tmp/enfusion-mcp-uv-cache uv lock --check
+UV_CACHE_DIR=<uv-cache> uv lock --check
 exit 0; Resolved 90 packages
 
 .venv/bin/ruff format --check .
@@ -90,7 +88,7 @@ The required suites were also run separately:
 Build and metadata validation:
 
 ```text
-UV_CACHE_DIR=/tmp/enfusion-mcp-uv-cache uv build --no-build-isolation --out-dir /tmp/enfusion-mcp-checkpoint-c-build.o6vvcg
+UV_CACHE_DIR=<uv-cache> uv build --no-build-isolation --out-dir <build-directory>
 exit 0
 Successfully built enfusion_mcp-0.1.0a0.tar.gz
 Successfully built enfusion_mcp-0.1.0a0-py3-none-any.whl
@@ -111,11 +109,11 @@ hash-bearing exports with the project itself omitted:
 
 ```text
 production export: 30 distributions
-.venv/bin/pip-audit --progress-spinner off --requirement /tmp/enfusion-mcp-prod-final.txt
+.venv/bin/pip-audit --progress-spinner off --requirement <production-export>
 exit 0; No known vulnerabilities found
 
 full dev/test export: 89 distributions
-.venv/bin/pip-audit --progress-spinner off --requirement /tmp/enfusion-mcp-full-final.txt
+.venv/bin/pip-audit --progress-spinner off --requirement <full-export>
 exit 0; No known vulnerabilities found
 ```
 
@@ -133,20 +131,20 @@ e77cc2c feat: add deterministic planning and coordinated apply
 a7657dd chore: establish audited Python MCP scaffold
 ```
 
-No commit was pushed. The final `git log` in the handoff also includes the
-documentation commit that contains this report.
+At this checkpoint the commits were still local.
 
 ## Historical staged bridge manifest
 
-The following sizes/hashes belong only to the checkpoint source revision. They
-must not be used to verify or install today's source. The original local
-destination is represented by this placeholder:
+The sizes and hashes below identify the Checkpoint C artifact. Use the
+[current installation procedure](BRIDGE_INSTALLATION_PLAN.md#installation-procedure)
+to verify the manifest for a later source revision. The proposed destination
+was the following directory under the selected addon.
 
 ```text
 /path/to/addon/Scripts/WorkbenchGame/EnfusionMCP
 ```
 
-Only these files are proposed:
+The proposal covered these three files.
 
 | Staged source | Bytes | SHA-256 | Proposed destination filename |
 |---|---:|---|---|

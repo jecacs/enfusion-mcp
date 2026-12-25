@@ -1,8 +1,10 @@
 # Design decisions and evidence limits
 
-These decisions record the implementation boundary established during the
-initial checkpoints. They distinguish source and simulated evidence from
-properties that require live Workbench validation.
+This historical record covers the design decisions made during the initial
+Checkpoints A–C. It distinguishes source and simulated evidence from properties
+that require live Workbench validation. See the [project history](README.md#project-history)
+for later revisions and the [safe mode contract](SECURITY_SAFE_MODE.md) for
+current behavior.
 
 ## Accepted strengths
 
@@ -21,12 +23,12 @@ properties that require live Workbench validation.
 
 ## Clarifications adopted
 
-1. **MCP lifecycle.** Current MCP 2026-07-28 uses `server/discover`; legacy
-   clients use `initialize`. Official SDK 2.1.1 supports both. Both are tested.
-2. **Plan annotation.** The requested `readOnlyHint=true` is retained to mean
-   "no Workbench/world mutation". Planning necessarily inserts immutable
-   control-plane state in SQLite, so the standard's broader "does not change
-   its environment" interpretation is debatable and is documented explicitly.
+1. **MCP lifecycle.** MCP 2026-07-28 uses `server/discover`. Legacy clients use
+   `initialize`. The Checkpoint B tests covered both with official SDK 2.1.1.
+2. **Plan annotation.** The checkpoint used `readOnlyHint=true` to describe
+   read-only access to the Workbench world. Planning can insert an immutable
+   record in SQLite. The current tool advertises `readOnlyHint=false` to
+   account for that local write. See the [current annotations](SECURITY_SAFE_MODE.md#what-annotations-do-and-do-not-mean).
 3. **Expiry.** A deterministic plan has immutable creation/expiry metadata.
    Repeating identical input never renews an expired/applied/unknown/undone
    plan. A new workflow must change a hashed input such as seed.
@@ -65,21 +67,19 @@ properties that require live Workbench validation.
 12. **Protocol success literal.** `Ok` is an upstream compatibility assumption
     until a permitted live capture confirms it. Golden tests use literal bytes
     and state their provenance.
-13. **Catalog/live-sequence dependency.** An empty, unverified production
-    catalog cannot produce a live vegetation plan. The current bridge is
-    read-capable/create-disabled. After the first permissioned read-only
-    validation, exact resources must be established and a second reviewed
-    bridge/catalog revision (new build ID and catalog hash) must be installed
-    and validated before a production plan or apply can exist.
+13. **Catalog/live-sequence dependency.** The checkpoint staged a read-capable,
+    create-disabled bridge with an empty production catalog, so live planning
+    was unavailable. The [current qualification sequence](BRIDGE_INSTALLATION_PLAN.md#requirements-before-live-planapply)
+    retains that closed default and separates read-only validation, verified
+    resource planning, and controlled write testing into distinct builds.
 
 ## Claims deliberately deferred
 
 Static staged handler review cannot prove Enforce compilation, actual prefab
 loading/resource-name representation, transform round-tripping, rollback
-history semantics, or that a batch is removed by exactly one Ctrl+Z. The staged
-create path therefore remains independently hard-disabled after Checkpoint C.
-These properties require later permissioned validation before that gate can be
-changed and before any live mutation is acceptable.
+history semantics, or that a batch is removed by exactly one Ctrl+Z. Checkpoint C
+kept the create path independently hard-disabled. The current staged v2
+read-only build retains that gate. Live validation still requires approval.
 
 The initial checkpoints did not inspect an active addon, so their reports do
 not establish destination identity or the absence of file collisions. Actual

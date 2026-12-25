@@ -1,18 +1,18 @@
 # Independent review corrections
 
-Review baseline: `1a633cb67d82a574dc26297377cf51f57470759c`.
-Historical correction report dated 2026-09-06. Its verification results and
-manifest describe the commits below, not the current source. Local paths and
-package identifiers are generalized for public documentation. Windows path
-normalization was outside this review's scope. No active-project, Proton,
-Workbench, or port-5775 access was part of the revision.
+Historical correction report dated 2026-09-06. The review baseline was
+`1a633cb67d82a574dc26297377cf51f57470759c`. Its verification results and
+manifest describe the commits below. See the [project history](README.md#project-history)
+for later revisions. Windows path normalization was outside this review's
+scope. No active-project, Proton, Workbench, or port-5775 access was part of
+the revision.
 
 Implementation commits: `8a95e62` (lock deadlines) and `341142b` (durable
 mutation policy, planner/service validation, bridge transforms and regressions).
 
-The original Checkpoint C test results were reproducible, but they did not
-establish the complete requested safety contract. `CHECKPOINT_C.md` is retained
-as a historical report; its old handler hashes are not the current manifest.
+The original [Checkpoint C test results](CHECKPOINT_C.md) were reproducible.
+The review identified gaps in the safety contract and produced a separate
+staged manifest below.
 
 ## Implemented corrections
 
@@ -58,10 +58,11 @@ SampleWorldEditorTool source referenced in `ENFORCE_BRIDGE.md`. Static tests
 cannot execute Enforce. Compilation, source/runtime transform round trips,
 resource loading, rollback, and one Ctrl+Z remain unverified in live Workbench.
 
-The production catalog remains empty because no permitted source establishes
-the required exact vegetation prefabs. `MUTATION_IMPLEMENTATION_VALIDATED`
-remains false. This revision is staged and cannot enable live creation simply
-by changing client configuration. No handler was installed.
+The correction kept the production catalog empty because the available
+reference did not establish the exact vegetation prefabs. It retained
+`MUTATION_IMPLEMENTATION_VALIDATED=false` and staged the handlers for future
+read-only validation. No handler was installed. The current v2 build also
+ships with an empty allowlist and creation disabled.
 
 Windows trailing-dot/path normalization findings were outside the scope of
 this correction; `path_types.py` and its tests were unchanged in that revision.
@@ -73,17 +74,18 @@ files and destination before installation; review and approve a concrete plan
 before application. Do not delete state or switch state directories to bypass
 unresolved operations.
 
-Before deploying this revision to any existing MCP clients, stop all old Python
-server processes, back up the shared state while they are stopped, and restart
-all clients with the corrected revision. Schema migration cannot make an
-already-running old process follow the new guards. This development task did
-not start/stop user applications or migrate any active-project state.
+The upgrade procedure for this revision called for stopping old Python server
+processes, backing up the shared state, and restarting all clients together.
+Already-running old processes would continue using the old guards. User
+applications and active-project state were untouched during development. For
+current upgrades, see the [maintenance guide](MAINTENANCE.md).
 
 ## Verification
 
 Commands ran inside this repository using its existing local `.venv`. Network
 tests used only fake servers on ephemeral loopback ports. Mutation regression
-tests used synthetic plans/bridges and temporary ledgers.
+tests used synthetic plans and bridges with temporary ledgers. Temporary paths
+appear as placeholders.
 
 ```text
 .venv/bin/pytest -q
@@ -101,13 +103,13 @@ All checks passed!; exit 0
 .venv/bin/mypy
 Success: no issues found in 28 source files; exit 0
 
-UV_CACHE_DIR=/tmp/enfusion-mcp-review-uv-cache uv lock --check --offline
+UV_CACHE_DIR=<uv-cache> uv lock --check --offline
 Resolved 90 packages; exit 0
 
-.venv/bin/pip-audit --progress-spinner off --requirement /tmp/enfusion-mcp-fixes-prod.txt
+.venv/bin/pip-audit --progress-spinner off --requirement <production-export>
 No known vulnerabilities found; exit 0
 
-.venv/bin/pip-audit --progress-spinner off --requirement /tmp/enfusion-mcp-fixes-full.txt
+.venv/bin/pip-audit --progress-spinner off --requirement <full-export>
 No known vulnerabilities found; exit 0
 ```
 
@@ -115,18 +117,17 @@ Package validation used the existing locked local build tools, without network
 or build isolation:
 
 ```text
-UV_CACHE_DIR=/tmp/enfusion-mcp-review-uv-cache uv build --no-build-isolation --offline --out-dir /tmp/enfusion-mcp-fixes-build.GJhedm
+UV_CACHE_DIR=<uv-cache> uv build --no-build-isolation --offline --out-dir <build-directory>
 Successfully built enfusion_mcp-0.1.0a0.tar.gz
 Successfully built enfusion_mcp-0.1.0a0-py3-none-any.whl
 exit 0
 
-.venv/bin/twine check /tmp/enfusion-mcp-fixes-build.GJhedm/*
+.venv/bin/twine check <wheel> <sdist>
 wheel: PASSED; sdist: PASSED; exit 0
 ```
 
-The final documentation-containing artifacts are rebuilt after writing this
-report. Their hashes are reported in the final handoff; the sdist cannot embed
-a hash of itself here. Nothing is published.
+These checks covered the artifacts built before the final documentation.
+Nothing was published as part of this review.
 
 The audit inputs were separate frozen/hash-bearing `uv export` outputs with
 `--no-emit-project`, production using `--no-dev` and full using `--all-groups`.
@@ -138,9 +139,10 @@ Enforce tests remain 36 source/contract checks, not runtime engine tests.
 
 ## Historical staged manifest
 
-These sizes/hashes apply only to the correction commits above. Calculate fresh
-hashes before installing the current source. The original unread destination is
-represented by this placeholder:
+The sizes and hashes below identify the correction artifact. Use the
+[current installation procedure](BRIDGE_INSTALLATION_PLAN.md#installation-procedure)
+to verify the manifest for a later source revision. The proposed destination
+was the following directory under the selected addon.
 
 ```text
 /path/to/addon/Scripts/WorkbenchGame/EnfusionMCP
@@ -154,5 +156,6 @@ represented by this placeholder:
 
 Only these three handler roles were proposed for installation at the time.
 Existing-file collisions were unknown because the active project was not read.
-No files were installed, overwritten, or removed there. The earlier manifest in
-`CHECKPOINT_C.md` applies only to its own historical source revision.
+No files were installed, overwritten, or removed there. The
+[Checkpoint C manifest](CHECKPOINT_C.md#historical-staged-bridge-manifest)
+identifies the earlier artifact.

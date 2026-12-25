@@ -1,5 +1,8 @@
 # Local ledger maintenance
 
+Run the examples from the source checkout after `uv sync --frozen`.
+For another installation, replace `.venv/bin/python` with the absolute
+path to the Python interpreter in that installation.
 Use the same installed Python environment and explicit `ENFUSION_*` values
 as the server that recorded the operation. In particular, keep the original
 state directory, canonical Proton project paths, world and Workbench endpoint.
@@ -18,9 +21,9 @@ or both when verifying a binding. These placeholders must be replaced with
 values from the operation being investigated.
 
 ```bash
-python -m enfusion_mcp.maintenance inspect --plan-id "$PLAN_ID"
-python -m enfusion_mcp.maintenance inspect --idempotency-key "$OPERATION_KEY"
-python -m enfusion_mcp.maintenance blocking
+.venv/bin/python -m enfusion_mcp.maintenance inspect --plan-id "$PLAN_ID"
+.venv/bin/python -m enfusion_mcp.maintenance inspect --idempotency-key "$OPERATION_KEY"
+.venv/bin/python -m enfusion_mcp.maintenance blocking
 ```
 
 `blocking` shows the operation currently preventing a new create at the
@@ -98,9 +101,9 @@ With the reviewed file and the original configuration, run the retirement
 once and check the recorded disposition and any remaining endpoint blocker.
 
 ```bash
-python -m enfusion_mcp.maintenance retire --evidence "$REVIEWED_DECISION_JSON"
-python -m enfusion_mcp.maintenance inspect --plan-id "$PLAN_ID" --idempotency-key "$OPERATION_KEY"
-python -m enfusion_mcp.maintenance blocking
+.venv/bin/python -m enfusion_mcp.maintenance retire --evidence "$REVIEWED_DECISION_JSON"
+.venv/bin/python -m enfusion_mcp.maintenance inspect --plan-id "$PLAN_ID" --idempotency-key "$OPERATION_KEY"
+.venv/bin/python -m enfusion_mcp.maintenance blocking
 ```
 
 Retirement requires immediate acquisition of the exclusive endpoint lock. It
