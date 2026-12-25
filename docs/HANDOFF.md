@@ -59,6 +59,12 @@ The original [audit](AUDIT_2026-12-24.md) describes the earlier revision.
   Check the [hosted Python 3.11–3.14 matrix](https://github.com/jecacs/enfusion-mcp/actions/workflows/ci.yml)
   for the exact revision under review. Require a passing run before release.
   See [V07](DEV_PLAN.md#v07) and the [verification commands](DEV_PLAN.md#v11).
+- The [first hosted run](https://github.com/jecacs/enfusion-mcp/actions/runs/51794278214)
+  on `91b4041` exposed a test fixture hang. The fake TCP server waited for
+  active connections before cancelling deliberately stalled handlers.
+  The follow-up closes those connections before awaiting server shutdown.
+  A bounded local probe reproduced the hang on Python 3.12 and 3.14 and
+  passed three times each on 3.11, 3.12 and 3.14 after the fix.
 - Real schema 1 and 2 implementations from `1a633cb` and `12cb93c` created
   temporary databases. Schema 3 preserved uncertain bindings and history.
   Review also verified that a malformed database is refused before WAL
@@ -94,7 +100,7 @@ primary task. Independent tasks may run concurrently under separate owners.
 | [V04](DEV_PLAN.md#v04) | DONE | — | 2026-12-25 · [Offline v2 snapshot contract](ENFORCE_BRIDGE.md#version-2-integration-contract). Real project evidence awaits V08 |
 | [V05](DEV_PLAN.md#v05) | DONE | — | 2026-12-25 · [Both STDIO lifecycles, stale context, maximum batch and reattachment](../tests/test_stdio_blackbox.py) |
 | [V06](DEV_PLAN.md#v06) | DONE | — | 2026-12-25 · [Read-only generation and synthetic candidate tests](CATALOG.md). No real resources validated |
-| [V07](DEV_PLAN.md#v07) | DONE | — | 2026-12-25 · [Inventory and responsiveness](PERFORMANCE.md), CI configured. Native timings await V10 |
+| [V07](DEV_PLAN.md#v07) | DONE | — | 2026-12-25 · [Inventory and responsiveness](PERFORMANCE.md), local CI checks and [test server cleanup](../tests/test_net_api.py). Check hosted results for the current SHA |
 | [V08](DEV_PLAN.md#v08) | BLOCKED | — | Owner requested no editor launch. Await approved disposable target, installation and live read scope |
 | [V09](DEV_PLAN.md#v09) | QUEUED | — | Real resources and planning |
 | [V10](DEV_PLAN.md#v10) | QUEUED | — | Controlled writes and Undo |

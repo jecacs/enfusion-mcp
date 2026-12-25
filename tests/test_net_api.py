@@ -36,20 +36,20 @@ ConnectionHandler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Await
 @asynccontextmanager
 async def loopback_server(handler: ConnectionHandler) -> AsyncIterator[int]:
     """Run a fake server only on 127.0.0.1 and an OS-assigned port."""
-    tasks: set[asyncio.Task[None]] = set()
+    connections: dict[asyncio.Task[None], asyncio.StreamWriter] = {}
+    closing = False
 
     async def dispatch(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             await handler(reader, writer)
         finally:
             writer.close()
-            with suppress(ConnectionError, OSError):
-                await writer.wait_closed()
 
     def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        task = asyncio.create_task(dispatch(reader, writer))
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
+        if closing:
+            writer.close()
+            return
+        connections[asyncio.create_task(dispatch(reader, writer))] = writer
 
     server = await asyncio.start_server(connected, "127.0.0.1", 0)
     socket = server.sockets[0]
@@ -57,12 +57,19 @@ async def loopback_server(handler: ConnectionHandler) -> AsyncIterator[int]:
     try:
         yield address[1]
     finally:
+        closing = True
         server.close()
-        await server.wait_closed()
-        for task in tasks:
+        # wait_closed() can wait for active connections, including stalled handlers.
+        for task, writer in connections.items():
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            writer.close()
+        async with asyncio.timeout(5):
+            if connections:
+                await asyncio.gather(*connections, return_exceptions=True)
+            for writer in connections.values():
+                with suppress(ConnectionError, OSError):
+                    await writer.wait_closed()
+            await server.wait_closed()
 
 
 async def read_request(reader: asyncio.StreamReader) -> bytes:
