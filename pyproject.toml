@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling==1.27.0"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
   "mcp==2.1.1",
-  "pydantic==2.13.5",
+  "pydantic==2.14.4",
 ]
 
 [project.scripts]
@@ -32,7 +32,7 @@ enfusion-mcp = "enfusion_mcp.cli:main"
 [dependency-groups]
 dev = [
   "build>=1.2,<2",
-  "hatchling==1.27.0",
+  "hatchling==1.33.0",
   "mypy>=1.15,<2",
   "pip-audit>=2.8,<3",
   "pytest>=9.0.3,<10",
