@@ -24,6 +24,8 @@ disabled and the Enforce bridge still needs live testing in Workbench.
   response or a blocked operation without editing the world.
 - [Safe mode](SECURITY_SAFE_MODE.md) and the [threat model](THREAT_MODEL.md)
   cover the server's restrictions and the limits of the loopback connection.
+- [Security policy](../SECURITY.md) explains how to report concerns privately
+  and which repository checks run in GitHub Actions.
 
 ## Develop and verify
 

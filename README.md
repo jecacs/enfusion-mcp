@@ -1,6 +1,7 @@
 # Enfusion MCP
 
 [![CI](https://github.com/jecacs/enfusion-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jecacs/enfusion-mcp/actions/workflows/ci.yml)
+[![Security](https://github.com/jecacs/enfusion-mcp/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/jecacs/enfusion-mcp/actions/workflows/security.yml)
 
 Enfusion MCP connects a local [Model Context Protocol](https://modelcontextprotocol.io/)
 client to **Arma Reforger Enfusion Workbench** on Linux through Proton.
@@ -153,7 +154,8 @@ The [workflow guide](docs/VEGETATION_MCP.md) details the recovery rules.
 The server exposes five fixed tools. It cannot run arbitrary scripts,
 forward arbitrary editor requests, create layers or save a world.
 The editor's loopback API has no meaningful authentication. Use a trusted
-local machine and review [safe mode](docs/SECURITY_SAFE_MODE.md).
+local machine and review [safe mode](docs/SECURITY_SAFE_MODE.md). For
+private reporting guidance and repository checks, see [SECURITY.md](SECURITY.md).
 
 Before upgrading, resolve outstanding operations with the matching runtime,
 stop all cooperating clients and back up shared state. Update the server
@@ -165,6 +167,7 @@ Run from the synchronized checkout. Tests use temporary directories and
 fake servers on ephemeral loopback ports.
 
 ```sh
+.venv/bin/python -I tools/check_dependencies.py
 uv lock --check --offline
 .venv/bin/ruff format --check .
 .venv/bin/ruff check .

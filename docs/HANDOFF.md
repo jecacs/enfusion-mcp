@@ -19,6 +19,10 @@ Proton path mapping, shared SQLite state and sender identity across
 container restarts. The goal is a Docker-only installation for Linux users.
 No Docker implementation or published image is available yet.
 
+**Repository checks** · Consult [the security policy](../SECURITY.md) for
+the lockfile and repository checks. Keep the existing Linux matrix green.
+Review Dependabot proposals manually, including changes to pinned actions.
+
 **Editor boundary** · [V08](DEV_PLAN.md#v08) requires a disposable addon
 copy and a separately approved, read-only trial. Before any installation,
 check the revision and the [handler hashes](#offline-evidence).

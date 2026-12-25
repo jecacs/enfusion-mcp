@@ -21,15 +21,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check dependency policy before installation
+        run: python3 -I tools/check_dependencies.py
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.14.0"
-      - name: Install locked dependencies
+          enable-cache: false
+      - name: Verify the lockfile and install pinned wheels
         run: |
           uv python install "$CI_PYTHON_VERSION"
-          uv sync --frozen --python "$CI_PYTHON_VERSION"
-      - name: Verify the lockfile
-        run: uv lock --check --offline
+          uv lock --check --offline --python "$CI_PYTHON_VERSION"
+          uv sync --frozen --no-cache --no-install-project --no-build --python "$CI_PYTHON_VERSION"
+          uv sync --frozen --offline --no-editable --no-build-isolation --python "$CI_PYTHON_VERSION"
       - name: Verify formatting and lint
         run: |
           .venv/bin/ruff format --check .
