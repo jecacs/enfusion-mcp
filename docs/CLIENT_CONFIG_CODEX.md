@@ -43,9 +43,13 @@ ENFUSION_STATE_DIR = "/path/to/enfusion-mcp/.state"
 ```
 
 `default_tools_approval_mode = "writes"` uses MCP read-only annotations for the
-default decision, while the per-tool rule pins `vegetation_apply` to a prompt.
-The `enabled_tools` list is another client-side allowlist. None of these replaces
-server-side checks.
+default decision. It treats `vegetation_plan` as a write to the local ledger.
+The per-tool rule pins `vegetation_apply` to a prompt for the exact reviewed
+plan. The `enabled_tools` list restricts tools exposed by the client. The
+server independently validates requests.
+
+Use the [first apply and recovery workflow](CLIENT_CONFIG_GENERIC.md#first-apply-and-recovery).
+Keep the original plan ID and UUID for direct recovery after a lost reply.
 
 The command is an absolute, local, lock-file-built executable. Do not replace it
 with `npx`, `uvx ...@latest`, a shell wrapper, or a remote package name.

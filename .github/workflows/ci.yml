@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    env:
+      CI_PYTHON_VERSION: ${{ matrix.python-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.14.0"
+      - name: Install locked dependencies
+        run: |
+          uv python install "$CI_PYTHON_VERSION"
+          uv sync --frozen --python "$CI_PYTHON_VERSION"
+      - name: Verify the lockfile
+        run: uv lock --check --offline
+      - name: Verify formatting and lint
+        run: |
+          .venv/bin/ruff format --check .
+          .venv/bin/ruff check .
+      - name: Check types
+        run: .venv/bin/mypy
+      - name: Verify the generated catalog
+        run: .venv/bin/python -m tools.build_catalog --check
+      - name: Run test suite
+        timeout-minutes: 5
+        run: .venv/bin/pytest -q
+      - name: Build and verify distributions
+        run: |
+          artifact_dir=$(mktemp -d "$RUNNER_TEMP/enfusion-mcp-dist.XXXXXX")
+          uv build --offline --no-build-isolation --python .venv/bin/python --out-dir "$artifact_dir"
+          .venv/bin/twine check "$artifact_dir"/*.tar.gz "$artifact_dir"/*.whl

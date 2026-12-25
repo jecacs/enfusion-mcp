@@ -48,6 +48,8 @@ from enfusion_mcp.planner import (
 RESOURCE_A = "{0000000000000001}Prefabs/Synthetic/Bush A.et"
 RESOURCE_B = "{0000000000000002}Prefabs/Synthetic/Куст Б.et"
 CREATED_AT = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+WORLD_ABSOLUTE_PATH = r"C:\project\world.ent"
+TARGET_SCOPE_DIGEST = "0123456789abcdef" * 4
 
 
 def _point(x: float, z: float, y: float = 0.0) -> Vec3:
@@ -97,6 +99,8 @@ def _context(
     effective_catalog = _catalog() if catalog is None else catalog
     return PlanningContext(
         world_path="$myaddon:world.ent",
+        world_absolute_path=WORLD_ABSOLUTE_PATH,
+        target_scope_digest=TARGET_SCOPE_DIGEST,
         mode="edit",
         current_subscene=7,
         current_layer_id=42,
@@ -717,6 +721,7 @@ def test_no_terrain_returns_typed_failure_instead_of_unapplyable_zero_plan() -> 
     with pytest.raises(NoValidPlacementsError) as captured:
         finalize_vegetation_plan(prepared, samples, created_at=CREATED_AT)
     assert captured.value.code == "NO_VALID_PLACEMENTS"
+    assert "No terrain was found" in str(captured.value)
     stats = dict(captured.value.rejection_stats)
     assert stats["no_terrain"] == len(samples)
     assert stats["accepted"] == 0
@@ -804,9 +809,11 @@ def test_slope_filter_conservatively_matches_enforce_float32_cosine_boundary() -
         for query in prepared.terrain_queries
     )
 
-    with pytest.raises(PlannerError) as captured:
+    with pytest.raises(NoValidPlacementsError) as captured:
         finalize_vegetation_plan(prepared, samples, created_at=CREATED_AT)
     assert captured.value.code == "NO_VALID_PLACEMENTS"
+    assert "Terrain slope exceeded" in str(captured.value)
+    assert dict(captured.value.rejection_stats)["slope_exceeded"] == len(samples)
 
 
 @pytest.mark.parametrize("delta", [-1, 1])
@@ -938,6 +945,8 @@ def test_canonical_plan_is_fixed_point_complete_and_entity_names_are_derived() -
     assert payload["algorithmVersion"] == ALGORITHM_VERSION
     assert payload["schemaVersion"] == PLAN_SCHEMA_VERSION
     assert payload["context"]["worldPath"] == "$myaddon:world.ent"
+    assert payload["context"]["worldAbsolutePath"] == WORLD_ABSOLUTE_PATH
+    assert payload["context"]["targetScopeDigest"] == TARGET_SCOPE_DIGEST
     assert payload["context"]["currentSubscene"] == 7
     assert payload["shape"]["name"] == "Посадочная Shape"
     assert payload["shape"]["pointsWorldUm"][1]["z"] == 30 * COORDINATE_SCALE
@@ -952,6 +961,59 @@ def test_canonical_plan_is_fixed_point_complete_and_entity_names_are_derived() -
     ]
     assert plan.placements[0].entity_name == f"EnfusionMCP_{plan.plan_id}_0"
     assert plan.as_output().mutated_workbench is False
+
+
+def test_target_scope_is_part_of_plan_identity_and_observed_path_is_private() -> None:
+    catalog = _catalog()
+    request = _request(seed=42)
+    context = _context(catalog=catalog)
+    other_scope = replace(context, target_scope_digest="3" * 64)
+    other_path = replace(context, world_absolute_path="C:/other/project/world.ent")
+
+    baseline, different_scope, different_path = (
+        plan_vegetation(candidate, request, catalog, _flat_samples, created_at=CREATED_AT)
+        for candidate in (context, other_scope, other_path)
+    )
+
+    assert len({baseline.plan_id, different_scope.plan_id, different_path.plan_id}) == 3
+    assert "world_absolute_path" not in repr(context)
+    for candidate, plan in ((context, baseline), (other_path, different_path)):
+        payload = plan.as_output().model_dump_json()
+        assert "worldAbsolutePath" not in payload
+        assert "world_absolute_path" not in payload
+        assert json.dumps(candidate.world_absolute_path) not in payload
+        assert "canonical_json" not in repr(plan)
+
+
+@pytest.mark.parametrize("digest", ["", "A" * 64, "f" * 63, "g" * 64])
+def test_invalid_target_scope_digest_is_rejected(digest: str) -> None:
+    context = replace(_context(), target_scope_digest=digest)
+
+    with pytest.raises(PlannerError) as captured:
+        prepare_vegetation_plan(context, _request(), _catalog())
+
+    assert captured.value.code == "INVALID_TARGET_SCOPE_DIGEST"
+
+
+@pytest.mark.parametrize(
+    ("path", "error_code"),
+    [
+        ("", "INVALID_CONTEXT"),
+        ("C:/" + "a" * 4094, "INVALID_CONTEXT"),
+        ("/host/project/world.ent", "INVALID_WORLD_PATH"),
+        ("C:/project\\world.ent", "INVALID_WORLD_PATH"),
+    ],
+)
+def test_invalid_observed_world_path_is_rejected_without_exposing_it(
+    path: str, error_code: str
+) -> None:
+    context = replace(_context(), world_absolute_path=path)
+
+    with pytest.raises(PlannerError) as captured:
+        prepare_vegetation_plan(context, _request(), _catalog())
+
+    assert captured.value.code == error_code
+    assert not path or path not in str(captured.value)
 
 
 def test_relevant_context_constraint_and_palette_changes_change_plan_id() -> None:
@@ -1027,7 +1089,7 @@ def test_terrain_bounds_collapsed_by_fixed_precision_are_rejected() -> None:
     assert captured.value.code == "INVALID_TERRAIN_BOUNDS"
 
 
-def test_canonical_plan_has_a_golden_sha256() -> None:
+def test_v2_schema2_canonical_plan_has_a_golden_sha256() -> None:
     catalog = _catalog()
     plan = plan_vegetation(
         _context(catalog=catalog),
@@ -1037,4 +1099,6 @@ def test_canonical_plan_has_a_golden_sha256() -> None:
         created_at=CREATED_AT,
     )
 
-    assert plan.plan_id == "eef04e6ba3066c329209ad4489a5e4f9fa34835bf39608698cacc5a42f5ffac8"
+    assert ALGORITHM_VERSION == "enfusion-mcp-pcg32-poisson-v2"
+    assert PLAN_SCHEMA_VERSION == 2
+    assert plan.plan_id == "ba7844a9bae5fd76b19133ccc3c536f4f97c28d08b104e3bb180e18e6755ee8d"

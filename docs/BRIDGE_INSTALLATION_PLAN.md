@@ -69,25 +69,26 @@ has no project-specific default.
 
 ## Requirements before live plan/apply
 
-The current source has an empty production catalog and
-`MUTATION_IMPLEMENTATION_VALIDATED=false`. It can support compilation and
-read-only context/terrain validation, but it cannot produce or apply a live
-vegetation plan.
+The alpha has an empty production catalog and
+`MUTATION_IMPLEMENTATION_VALIDATED=false`. It cannot produce or apply a live
+vegetation plan. The [offline catalog builder](CATALOG.md) separates enabling
+a candidate for testing from certifying it for release. The stages below
+require future Workbench validation. No runtime setting opens the gate.
 
-To enable a future live-capable revision:
+| Candidate | What may be tested with approval | Required evidence before advancing |
+| --- | --- | --- |
+| [Read-only build](DEV_PLAN.md#v08) | Script compilation, module status, handler decoding, open addon and world identity, layer and Shape checks and terrain batches | Clean validation, matched observations and no changes to the world |
+| [Planning build](DEV_PLAN.md#v09) | A verified resource manifest shared by Python and Enforce, with creation still disabled | A repeatable local plan for 8–12 placements on `MCP_Preview`, checked against the selected area and real terrain |
+| [Write candidate](DEV_PLAN.md#v10) | The reviewed implementation with a distinct build ID, tested on a backed-up disposable copy | Exact transforms, reconciliation after a lost reply, verified cleanup and one Undo for a successful vegetation batch |
 
-1. Establish exact vegetation resource names for the target Tools/addon build
-   and put the identical exact allowlist and catalog hash in Python and Enforce.
-2. Validate editor-source scale/yaw writes, failure cleanup, and Undo against
-   that live build; address script validation and read-only contract findings.
-3. Review the implementation before changing `MUTATION_IMPLEMENTATION_VALIDATED`
-   and bumping the bridge build ID.
-4. Produce a reviewed source revision and a fresh installation manifest with
-   hashes; review and authorize installation of those changed files.
-5. Restart Workbench manually and pass `ValidateScripts` again.
+For **each** changed build, review the Python and bridge versions, manifest,
+destination and installation approval. Repeat the installation procedure,
+manual restart, `ValidateScripts` and read checks. The planning build's plan
+cannot be applied by the write candidate. Generate a fresh plan, review its
+actual placements and obtain explicit approval for that unexpired plan before
+any mutation. Never test creation by editing a switch in the installed copy.
 
-Only that later revision may generate a small initial plan, such as 8–12
-objects targeting `MCP_Preview`. Review the exact non-expired plan and explicitly
-approve its application before any mutation. If the build, catalog, Shape, or
-context changes, regenerate and review the plan. Installation permission does
-not authorize applying a plan.
+Hold release until [V11](DEV_PLAN.md#v11) passes for the qualified artifacts.
+The proposed [level design profile](DESIGN_MCP.md) requires separate tests for
+terrain, materials and generators. This installation sequence covers only the
+three staged vegetation handlers.

@@ -11,8 +11,9 @@ or unsafe configuration prevents the STDIO server from starting.
   There is no default map or wildcard: live context and plan identity must
   match the configured value, and the bridge checks the requested world against
   the currently open Workbench world before reconciliation or mutation.
-- Project host and engine paths must round-trip through real Proton
-  `dosdevices` mappings and the host path must remain in its configured root.
+- The configured engine path must resolve through real Proton `dosdevices`
+  mappings to the configured project root. Equivalent drive aliases normalize
+  to the longest matching mapped root, with drive letter as the tie-breaker.
 - Shared state uses one required canonical absolute local directory outside the
   project and Proton prefix.
 - The server never starts Steam/Proton/Workbench, creates a proxy/listener,
@@ -30,6 +31,11 @@ or unsafe configuration prevents the STDIO server from starting.
 - Failed mutation responses preserve typed uncertainty even if their
   diagnostics are oversized; unrelated pre-send failures do not erase a
   previously stored operation state.
+- An unresolved post-send operation requires the same plan ID and UUID for
+  direct reconciliation. Use local maintenance inspection if the MCP reply
+  is missing and send state is unclear. `PRE_SEND_FAILED` can represent a
+  proven unsent request or a proven effect-free bridge rejection. An eligible
+  `PLANNED` or `PRE_SEND_FAILED` plan can send a create on a same-key retry.
 - MCP wire output uses stdout exclusively; diagnostics use stderr.
 
 The current production vegetation catalog is intentionally empty because no
@@ -43,10 +49,10 @@ MCP annotations help compatible clients choose approval UX. They do not grant
 or enforce authority. The server validates the same policy even if a client
 ignores, removes, or misinterprets annotations.
 
-`vegetation_plan` is annotated read-only in the narrow Workbench/world sense.
-It does write an immutable plan record to the server's control-plane SQLite
-ledger, which is explicitly disclosed because the wider MCP meaning of
-"environment" can include such durable state.
+`vegetation_plan` has `readOnlyHint=false` and `destructiveHint=false` because
+it can add an immutable plan record to the local SQLite ledger. Its Workbench
+access is read-only. Repeated calls can add different plans if the observed
+context changes.
 
 `vegetation_apply` is additive, not a deletion tool, so it has
 `destructiveHint=false`; it still mutates unsaved editor state and creates an
@@ -55,9 +61,9 @@ reconcile, partial, conflict, and Ctrl+Z behaviour is proven end to end.
 
 ## Client-side approval
 
-Client allowlists and approval prompts are defense in depth and user experience,
-not server guarantees. A recommended client asks before `vegetation_apply` and
-allows the four read-oriented tools according to local policy.
+Clients should ask for approval of the exact reviewed plan before the first
+`vegetation_apply` and use their local policies for the three read-only tools
+and additive plan storage. See the [first apply and recovery workflow](CLIENT_CONFIG_GENERIC.md#first-apply-and-recovery).
 
 ## Out of scope
 

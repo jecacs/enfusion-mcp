@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from enfusion_mcp.catalog import PRODUCTION_CATALOG, VegetationCatalog
+from enfusion_mcp.catalog import BRIDGE_BUILD_ID, PRODUCTION_CATALOG, VegetationCatalog
 from enfusion_mcp.models import CatalogEntry
 
 
@@ -11,6 +11,8 @@ def test_production_catalog_is_explicitly_fail_closed() -> None:
     output = PRODUCTION_CATALOG.as_output()
     assert output.ok is True
     assert output.production_ready is False
+    assert output.create_enabled is False
+    assert BRIDGE_BUILD_ID == "enfusion-mcp-bridge-v2-read-only"
     assert output.entries == []
     assert len(output.catalog_hash) == 64
     assert "UNVERIFIED" in output.warnings[0]
@@ -60,6 +62,25 @@ def test_catalog_entries_are_frozen_after_hashing() -> None:
     with pytest.raises(ValidationError):
         entry.resource_name = "{0000000000000002}Prefabs/Synthetic/B.et"
     assert catalog.catalog_hash == before
+
+
+def test_catalog_readiness_and_create_capability_are_independent() -> None:
+    entry = CatalogEntry(
+        resource_name="{0000000000000001}Prefabs/Synthetic/A.et",
+        label="A",
+        provenance="unit",
+    )
+    planning = VegetationCatalog("v1", (entry,), production_ready=True)
+    write = VegetationCatalog("v1", (entry,), production_ready=True, create_enabled=True)
+
+    assert planning.as_output().create_enabled is False
+    assert "CREATE_DISABLED" in planning.as_output().warnings[0]
+    assert write.as_output().create_enabled is True
+    assert write.catalog_hash == planning.catalog_hash
+    with pytest.raises(ValueError, match="creation requires a production-ready catalog"):
+        VegetationCatalog("v1", (entry,), production_ready=False, create_enabled=True)
+    with pytest.raises(TypeError, match="create_enabled must be a bool"):
+        VegetationCatalog("v1", (entry,), production_ready=True, create_enabled=1)  # type: ignore[arg-type]
 
 
 def test_catalog_copies_runtime_list_into_an_immutable_tuple() -> None:

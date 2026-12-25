@@ -23,8 +23,6 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
-from enfusion_mcp.ledger import prepare_state_directory
-
 _DIGEST_LENGTH: Final = 64
 _DEFAULT_POLL_INTERVAL: Final = 0.01
 _MAX_TCP_PORT: Final = 65535
@@ -119,7 +117,13 @@ class TargetScope:
     def lock_filename(self) -> str:
         """Return a bounded filename containing no target-controlled text."""
 
-        return f"target-{self.endpoint_digest}.lock"
+        return endpoint_lock_filename(self.endpoint_canonical)
+
+
+def endpoint_lock_filename(endpoint: str) -> str:
+    """Return the lock filename for a canonical Workbench endpoint."""
+
+    return f"target-{hashlib.sha256(endpoint.encode('utf-8')).hexdigest()}.lock"
 
 
 class InterProcessFileLock:
@@ -138,10 +142,18 @@ class InterProcessFileLock:
     ) -> None:
         if not math.isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("poll_interval must be finite and positive")
-        self.path = Path(path)
-        self.mode = mode
+        self._path = Path(path)
+        self._mode = mode
         self.poll_interval = poll_interval
         self._descriptor: int | None = None
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def mode(self) -> LockMode:
+        return self._mode
 
     @property
     def acquired(self) -> bool:
@@ -154,29 +166,17 @@ class InterProcessFileLock:
 
         if self._descriptor is not None:
             raise LockError("this lock object is already acquired")
-        deadline = _deadline(timeout)
+        no_wait = timeout == 0
+        deadline = None if no_wait else _deadline(timeout)
         descriptor = _open_secure_lock_file(self.path)
-        operation = _flock_operation(self.mode) | fcntl.LOCK_NB
         try:
             while True:
                 try:
-                    fcntl.flock(descriptor, operation)
+                    _try_file_lock(descriptor, self.mode, deadline)
                 except BlockingIOError:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        raise LockTimeoutError(
-                            f"timed out acquiring {self.mode.value} lock"
-                        ) from None
-                    remaining = None if deadline is None else deadline - time.monotonic()
-                    delay = (
-                        self.poll_interval
-                        if remaining is None
-                        else min(self.poll_interval, max(0.0, remaining))
+                    time.sleep(
+                        _poll_delay(self.mode, self.poll_interval, deadline, no_wait=no_wait)
                     )
-                    if delay == 0:
-                        raise LockTimeoutError(
-                            f"timed out acquiring {self.mode.value} lock"
-                        ) from None
-                    time.sleep(delay)
                 else:
                     self._descriptor = descriptor
                     return
@@ -208,6 +208,9 @@ class TargetLockManager:
     """Combine an async writer-preferring RW lock with Linux ``flock``."""
 
     def __init__(self, state_dir: Path, *, allowed_root: Path) -> None:
+        # The ledger uses the file lock during initialization.
+        from enfusion_mcp.ledger import prepare_state_directory  # noqa: PLC0415
+
         self.state_dir = prepare_state_directory(state_dir, allowed_root=allowed_root)
         self._local_locks: dict[str, _AsyncReaderWriterLock] = {}
 
@@ -229,13 +232,13 @@ class TargetLockManager:
         mode: LockMode,
         *,
         wait_limit: float | None = None,
-    ) -> Iterator[None]:
-        """Synchronously hold a target lock."""
+    ) -> Iterator[InterProcessFileLock]:
+        """Synchronously hold a target lock and yield proof of its acquisition."""
 
         lock = self.file_lock(scope, mode)
         lock.acquire(timeout=wait_limit)
         try:
-            yield
+            yield lock
         finally:
             lock.release()
 
@@ -248,19 +251,8 @@ class TargetLockManager:
     ) -> AsyncIterator[None]:
         """Allow concurrent read-only work while excluding apply/reconcile."""
 
-        deadline = _deadline(wait_limit)
-        local_lock = self._local_lock(scope)
-        await _acquire_local_lock(local_lock, LockMode.SHARED, deadline=deadline)
-        try:
-            descriptor = await _acquire_file_lock_async(
-                self.lock_path(scope), LockMode.SHARED, wait_limit=_remaining_wait(deadline)
-            )
-            try:
-                yield
-            finally:
-                _release_descriptor(descriptor)
-        finally:
-            await local_lock.release_shared()
+        async with self._lock(scope, LockMode.SHARED, wait_limit=wait_limit):
+            yield
 
     @asynccontextmanager
     async def exclusive(
@@ -271,19 +263,36 @@ class TargetLockManager:
     ) -> AsyncIterator[None]:
         """Serialize mutation/reconciliation for exactly one target scope."""
 
-        deadline = _deadline(wait_limit)
+        async with self._lock(scope, LockMode.EXCLUSIVE, wait_limit=wait_limit):
+            yield
+
+    @asynccontextmanager
+    async def _lock(
+        self,
+        scope: TargetScope,
+        mode: LockMode,
+        *,
+        wait_limit: float | None,
+    ) -> AsyncIterator[None]:
+        no_wait = wait_limit == 0
+        deadline = None if no_wait else _deadline(wait_limit)
         local_lock = self._local_lock(scope)
-        await _acquire_local_lock(local_lock, LockMode.EXCLUSIVE, deadline=deadline)
+        await _acquire_local_lock(
+            local_lock, mode, wait_limit=0 if no_wait else _remaining_wait(deadline)
+        )
         try:
             descriptor = await _acquire_file_lock_async(
-                self.lock_path(scope), LockMode.EXCLUSIVE, wait_limit=_remaining_wait(deadline)
+                self.lock_path(scope), mode, deadline=deadline, no_wait=no_wait
             )
             try:
                 yield
             finally:
                 _release_descriptor(descriptor)
         finally:
-            await local_lock.release_exclusive()
+            if mode is LockMode.SHARED:
+                await local_lock.release_shared()
+            else:
+                await local_lock.release_exclusive()
 
     def _local_lock(self, scope: TargetScope) -> _AsyncReaderWriterLock:
         lock = self._local_locks.get(scope.endpoint_digest)
@@ -343,10 +352,10 @@ async def _acquire_local_lock(
     lock: _AsyncReaderWriterLock,
     mode: LockMode,
     *,
-    deadline: float | None,
+    wait_limit: float | None,
 ) -> None:
     try:
-        async with asyncio.timeout(_remaining_wait(deadline)):
+        async with asyncio.timeout(wait_limit):
             if mode is LockMode.SHARED:
                 await lock.acquire_shared()
             else:
@@ -359,31 +368,38 @@ async def _acquire_file_lock_async(
     path: Path,
     mode: LockMode,
     *,
-    wait_limit: float | None,
-    poll_interval: float = _DEFAULT_POLL_INTERVAL,
+    deadline: float | None,
+    no_wait: bool,
 ) -> int:
-    deadline = _deadline(wait_limit)
     descriptor = _open_secure_lock_file(path)
-    operation = _flock_operation(mode) | fcntl.LOCK_NB
     try:
         while True:
             try:
-                fcntl.flock(descriptor, operation)
+                _try_file_lock(descriptor, mode, deadline)
             except BlockingIOError:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise LockTimeoutError(f"timed out acquiring {mode.value} lock") from None
-                remaining = None if deadline is None else deadline - time.monotonic()
-                delay = (
-                    poll_interval if remaining is None else min(poll_interval, max(0.0, remaining))
+                await asyncio.sleep(
+                    _poll_delay(mode, _DEFAULT_POLL_INTERVAL, deadline, no_wait=no_wait)
                 )
-                if delay == 0:
-                    raise LockTimeoutError(f"timed out acquiring {mode.value} lock") from None
-                await asyncio.sleep(delay)
             else:
                 return descriptor
     except BaseException:
         os.close(descriptor)
         raise
+
+
+def _try_file_lock(descriptor: int, mode: LockMode, deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise LockTimeoutError(f"timed out acquiring {mode.value} lock")
+    fcntl.flock(descriptor, _flock_operation(mode) | fcntl.LOCK_NB)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise LockTimeoutError(f"timed out acquiring {mode.value} lock")
+
+
+def _poll_delay(mode: LockMode, interval: float, deadline: float | None, *, no_wait: bool) -> float:
+    remaining = _remaining_wait(deadline)
+    if no_wait or remaining == 0:
+        raise LockTimeoutError(f"timed out acquiring {mode.value} lock") from None
+    return interval if remaining is None else min(interval, remaining)
 
 
 def _release_descriptor(descriptor: int) -> None:

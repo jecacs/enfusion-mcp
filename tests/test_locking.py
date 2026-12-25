@@ -8,9 +8,11 @@ from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import get_context
 from multiprocessing.connection import Connection
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from enfusion_mcp import locking
 from enfusion_mcp.locking import (
     InterProcessFileLock,
     LockError,
@@ -399,3 +401,59 @@ async def test_invalid_async_wait_limit_rejected_before_local_wait(tmp_path: Pat
         with pytest.raises(ValueError, match="non-negative"):
             async with manager.shared(scope, wait_limit=-1):
                 pytest.fail("invalid wait limit accepted")
+
+
+def test_sync_poller_cannot_enter_after_its_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = TargetLockManager(tmp_path / "state", allowed_root=tmp_path)
+    scope = _scope(tmp_path)
+    holder = manager.file_lock(scope, LockMode.EXCLUSIVE)
+    contender = manager.file_lock(scope, LockMode.EXCLUSIVE)
+    holder.acquire(timeout=0)
+    now = 0.0
+
+    def release_during_pause(_delay: float) -> None:
+        nonlocal now
+        now = 1.0
+        holder.release()
+
+    monkeypatch.setattr(
+        locking, "time", SimpleNamespace(monotonic=lambda: now, sleep=release_during_pause)
+    )
+    with pytest.raises(LockTimeoutError):
+        contender.acquire(timeout=0)
+    assert (holder.acquired, contender.acquired) == (True, False)
+    with pytest.raises(LockTimeoutError):
+        contender.acquire(timeout=0.1)
+    assert (holder.acquired, contender.acquired) == (False, False)
+    contender.acquire(timeout=0)
+    contender.release()
+
+
+async def test_async_poller_cannot_enter_after_its_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = TargetLockManager(tmp_path / "state", allowed_root=tmp_path)
+    scope = _scope(tmp_path)
+    holder = manager.file_lock(scope, LockMode.EXCLUSIVE)
+    holder.acquire(timeout=0)
+    now = 0.0
+
+    async def release_during_pause(_delay: float) -> None:
+        nonlocal now
+        now = 1.0
+        holder.release()
+
+    monkeypatch.setattr(locking, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(asyncio, "sleep", release_during_pause)
+    with pytest.raises(LockTimeoutError):
+        async with manager.exclusive(scope, wait_limit=0):
+            pytest.fail("nonblocking acquisition must not enter a held lock")
+    assert (holder.acquired,) == (True,)
+    with pytest.raises(LockTimeoutError):
+        async with manager.exclusive(scope, wait_limit=0.1):
+            pytest.fail("late poller must not enter")
+    assert not holder.acquired
+    async with manager.exclusive(scope, wait_limit=0):
+        pass

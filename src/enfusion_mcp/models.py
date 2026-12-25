@@ -50,6 +50,8 @@ class WorkbenchStatusOutput(StrictModel):
     reachable: bool
     workbench_running: bool | None = None
     world_editor_running: bool | None = None
+    workbench_scripts_compiled: bool | None = None
+    world_editor_scripts_compiled: bool | None = None
     safe_mode: Literal[True] = True
     host: Literal["127.0.0.1"] = "127.0.0.1"
     port: Literal[5775] = 5775
@@ -89,6 +91,7 @@ class WorldContextOutput(StrictModel):
     subscene: int | None = Field(default=None, ge=-1)
     current_layer_id: int | None = None
     active_layer_path: str | None = None
+    active_layer_locked: bool | None = None
     terrain_bounds: BoundsXZ | None = None
     selection_count: int | None = None
     selected_name: str | None = None
@@ -99,6 +102,12 @@ class WorldContextOutput(StrictModel):
     bridge_protocol_version: str | None = None
     bridge_build_id: str | None = None
     catalog_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    bridge_compatible: bool | None = None
+    project_verified: bool | None = None
+    catalog_ready: bool = False
+    bridge_create_enabled: bool | None = None
+    create_enabled: bool | None = None
+    plan_blocker: ToolErrorInfo | None = None
     error: ToolErrorInfo | None = None
 
     @model_validator(mode="after")
@@ -121,6 +130,7 @@ class VegetationCatalogOutput(StrictModel):
     version: str
     catalog_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     production_ready: bool
+    create_enabled: bool = False
     entries: list[CatalogEntry]
     warnings: list[str] = Field(default_factory=list)
     error: ToolErrorInfo | None = None
@@ -197,6 +207,41 @@ class PlannedPlacement(StrictModel):
     scale: float = Field(gt=0.0, le=10.0)
 
 
+class VegetationEffectiveLimits(StrictModel):
+    min_spacing_m: float = Field(gt=0.0, le=1000.0)
+    max_slope_deg: float = Field(ge=0.0, lt=90.0)
+    scale_min: float = Field(gt=0.0, le=10.0)
+    scale_max: float = Field(gt=0.0, le=10.0)
+
+
+PlanEligibilityCode = Literal[
+    "REVIEW_REQUIRED",
+    "UNDERFILLED_REVIEW",
+    "SAME_KEY_ONLY",
+    "CREATE_DISABLED",
+    "PLAN_EXPIRED",
+    "TARGET_OPERATION_UNRESOLVED",
+    "RECONCILE_ONLY",
+    "OPERATION_RETIRED",
+]
+
+
+class VegetationPlanReview(StrictModel):
+    world_path: str
+    selected_name: str
+    selected_class: str
+    accepted_count: int = Field(ge=1, le=100)
+    prefab_counts: dict[str, int]
+    effective_limits: VegetationEffectiveLimits
+    state: OperationStateName
+    expired: bool
+    operation_id: CanonicalUUIDString | None = None
+    retired: bool = False
+    create_eligible: bool
+    eligibility_code: PlanEligibilityCode
+    next_action: str
+
+
 class VegetationPlanOutput(StrictModel):
     ok: bool
     plan_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -208,6 +253,7 @@ class VegetationPlanOutput(StrictModel):
     created_at: str | None = None
     expires_at: str | None = None
     target_layer: TargetLayer | None = None
+    review: VegetationPlanReview | None = None
     mutated_workbench: Literal[False] = False
     error: ToolErrorInfo | None = None
 
@@ -225,7 +271,12 @@ class VegetationApplyOutput(StrictModel):
     plan_id: str = Field(pattern=r"^[0-9a-f]{64}$", max_length=64)
     operation_id: CanonicalUUIDString
     state: OperationStateName
-    created_count: int = Field(default=0, ge=0, le=100)
+    created_count: int = Field(
+        default=0, ge=0, le=100, description="Entity creations reported for this call."
+    )
+    matched_count: int = Field(
+        default=0, ge=0, le=100, description="Planned entities observed matching during this call."
+    )
     reconciled: bool = False
     world_saved: Literal[False] = False
     error: ToolErrorInfo | None = None

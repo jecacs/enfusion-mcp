@@ -1,7 +1,8 @@
 # Historical implementation plan
 
-This plan records the initial A–C development sequence. It is not a deployment
-checklist or current test report. For setup, use
+This plan records the initial A–C development sequence. Resume from
+[HANDOFF.md](HANDOFF.md) and follow the current [development plan](DEV_PLAN.md).
+For setup, use
 [BRIDGE_INSTALLATION_PLAN.md](BRIDGE_INSTALLATION_PLAN.md).
 
 ## Checkpoint A — reference and boundary

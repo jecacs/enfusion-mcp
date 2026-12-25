@@ -13,7 +13,7 @@ from enfusion_mcp.config import (
     ServerConfig,
     Settings,
 )
-from enfusion_mcp.path_types import EnginePath, HostPath, ResourceName
+from enfusion_mcp.path_types import EnginePath, HostPath, PathValidationError, ResourceName
 
 
 class _StringSubclass(str):
@@ -130,6 +130,27 @@ def test_direct_config_requires_typed_target_world(
     with pytest.raises(ConfigurationError, match="must be a ResourceName") as captured:
         replace(config, allowed_world="$myaddon:world.ent")  # type: ignore[arg-type]
     assert captured.value.field == "allowed_world"
+
+
+def test_target_world_enforces_the_bridge_character_limit(
+    valid_environment: dict[str, str],
+) -> None:
+    prefix = "$myaddon:Worlds/"
+    suffix = ".ent"
+    maximum = f"{prefix}{'Ж' * (512 - len(prefix) - len(suffix))}{suffix}"
+    valid_environment["ENFUSION_ALLOWED_WORLD"] = maximum
+    config = ServerConfig.from_env(valid_environment)
+    assert config.allowed_world.value == maximum
+
+    too_long = f"{maximum}x"
+    valid_environment["ENFUSION_ALLOWED_WORLD"] = too_long
+    with pytest.raises(ConfigurationError, match="512 characters") as env_error:
+        ServerConfig.from_env(valid_environment)
+    assert env_error.value.field == "ENFUSION_ALLOWED_WORLD"
+
+    with pytest.raises(ConfigurationError, match="512 characters") as direct_error:
+        replace(config, allowed_world=ResourceName(too_long))
+    assert direct_error.value.field == "allowed_world"
 
 
 @pytest.mark.parametrize(
@@ -300,6 +321,66 @@ def test_project_engine_path_must_match_real_dosdevices_mapping(
     assert captured.value.field == "ENFUSION_PROJECT_ENGINE_PATH"
 
 
+def test_equivalent_project_drive_aliases_store_the_preferred_spelling(
+    valid_environment: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    prefix = Path(valid_environment["ENFUSION_PROTON_PREFIX"])
+    project = Path(valid_environment["ENFUSION_PROJECT_HOST_PATH"])
+    (prefix / "dosdevices" / "z:").symlink_to(tmp_path, target_is_directory=True)
+    (prefix / "dosdevices" / "d:").symlink_to(prefix / "drive_c", target_is_directory=True)
+    (project.parent / "project alias").symlink_to(project, target_is_directory=True)
+    preferred = ServerConfig.from_env(valid_environment)
+    z_alias = "z:\\" + "\\".join(project.relative_to(tmp_path).parts)
+    d_alias = r"D:\users\steamuser\Моя карта"
+    symlink_alias = r"C:\users\steamuser\project alias"
+
+    for alias in (z_alias, d_alias, symlink_alias):
+        valid_environment["ENFUSION_PROJECT_ENGINE_PATH"] = alias
+        assert ServerConfig.from_env(valid_environment) == preferred
+        assert replace(preferred, project_engine_path=EnginePath(alias)) == preferred
+
+
+def test_project_engine_path_rejects_an_existing_project_copy(
+    valid_environment: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    prefix = Path(valid_environment["ENFUSION_PROTON_PREFIX"])
+    duplicate_drive = tmp_path / "duplicate-drive"
+    duplicate_project = duplicate_drive / "users" / "steamuser" / "Моя карта"
+    duplicate_project.mkdir(parents=True)
+    (prefix / "dosdevices" / "d:").symlink_to(duplicate_drive, target_is_directory=True)
+    config = ServerConfig.from_env(valid_environment)
+    wrong_project = r"D:\users\steamuser\Моя карта"
+    valid_environment["ENFUSION_PROJECT_ENGINE_PATH"] = wrong_project
+
+    with pytest.raises(ConfigurationError, match="does not map"):
+        ServerConfig.from_env(valid_environment)
+    with pytest.raises(ConfigurationError, match="does not map"):
+        replace(config, project_engine_path=EnginePath(wrong_project))
+
+
+@pytest.mark.parametrize(
+    ("path", "reason"),
+    [
+        (r"Q:\users\steamuser\Моя карта", "unknown Wine drive"),
+        (r"C:\users\steamuser.\Моя карта", "ambiguous"),
+        ("C:\\users\\steamuser\\Моя карта ", "ambiguous"),
+        ("C:\\users\\steamuser\\\ud800", "cannot be resolved"),
+    ],
+)
+def test_project_engine_path_rejects_unknown_and_ambiguous_mappings(
+    valid_environment: dict[str, str],
+    path: str,
+    reason: str,
+) -> None:
+    valid_environment["ENFUSION_PROJECT_ENGINE_PATH"] = path
+
+    with pytest.raises(ConfigurationError, match=reason) as captured:
+        ServerConfig.from_env(valid_environment)
+    assert captured.value.field == "ENFUSION_PROJECT_ENGINE_PATH"
+
+
 def test_project_engine_path_rejects_unc_and_device_paths(
     valid_environment: dict[str, str],
 ) -> None:
@@ -317,6 +398,119 @@ def test_broken_dosdevice_mapping_fails_closed(valid_environment: dict[str, str]
 
     with pytest.raises(ConfigurationError, match="broken dosdevices mapping"):
         ServerConfig.from_env(valid_environment)
+
+
+@pytest.mark.parametrize("resource_prefix", ["$myaddon:", "{0123456789ABCDEF}"])
+def test_observed_world_accepts_both_resource_forms_and_exact_drive_aliases(
+    valid_environment: dict[str, str],
+    tmp_path: Path,
+    resource_prefix: str,
+) -> None:
+    prefix = Path(valid_environment["ENFUSION_PROTON_PREFIX"])
+    project = Path(valid_environment["ENFUSION_PROJECT_HOST_PATH"])
+    world = project / "Worlds" / "Моя карта.ent"
+    world.parent.mkdir()
+    world.touch()
+    (prefix / "dosdevices" / "z:").symlink_to(tmp_path, target_is_directory=True)
+    valid_environment["ENFUSION_ALLOWED_WORLD"] = resource_prefix + "Worlds/Моя карта.ent"
+    config = ServerConfig.from_env(valid_environment)
+
+    config.validate_observed_world_path(config.project_engine_path.value + r"\Worlds\Моя карта.ent")
+    config.validate_observed_world_path("z:/" + world.relative_to(tmp_path).as_posix())
+
+
+@pytest.mark.parametrize(
+    "world_absolute_path",
+    [
+        "",
+        "world.ent",
+        r"C:/users/steamuser/Моя карта\world.ent",
+        "//?/C:/users/steamuser/Моя карта/world.ent",
+        "//server/share/world.ent",
+        "/users/steamuser/Моя карта/world.ent",
+        r"C:\users\steamuser\Моя карта\..\Моя карта\world.ent",
+        r"Q:\users\steamuser\Моя карта\world.ent",
+        r"C:\users\steamuser\Моя карта\world.ent.",
+        "C:\\users\\steamuser\\Моя карта\\world.ent ",
+        r"C:\users\steamuser\Моя карта\WORLD.ENT",
+        r"C:\users\steamuser\Моя карта\WORLD~1.ENT",
+        r"C:\users\steamuser\Моя карта\world.ent:stream",
+        r"C:\users\steamuser\Моя карта\Other\world.ent",
+        r"C:\users\steamuser\Моя карта\alias.ent",
+        "C:\\users\\steamuser\\Моя карта\\\ud800.ent",
+    ],
+)
+def test_unverified_observed_world_path_has_a_path_free_error(
+    valid_environment: dict[str, str],
+    tmp_path: Path,
+    world_absolute_path: str,
+) -> None:
+    config = ServerConfig.from_env(valid_environment)
+    project = config.project_host_path.path
+    world = project / "world.ent"
+    world.touch()
+    (project / "alias.ent").symlink_to(world)
+    other_world = project / "Other" / "world.ent"
+    other_world.parent.mkdir()
+    other_world.touch()
+
+    with pytest.raises(PathValidationError) as captured:
+        config.validate_observed_world_path(world_absolute_path)
+    assert str(captured.value) == "observed world path could not be verified"
+    assert captured.value.__cause__ is None
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory", "symlink", "fifo"])
+def test_observed_world_must_be_an_existing_canonical_regular_file(
+    valid_environment: dict[str, str],
+    kind: str,
+) -> None:
+    config = ServerConfig.from_env(valid_environment)
+    world = config.project_host_path.path / "world.ent"
+    if kind == "directory":
+        world.mkdir()
+    elif kind == "symlink":
+        actual = world.parent / "actual.ent"
+        actual.touch()
+        world.symlink_to(actual)
+    elif kind == "fifo":
+        os.mkfifo(world)
+
+    with pytest.raises(PathValidationError, match="observed world path could not be verified"):
+        config.validate_observed_world_path(config.project_engine_path.value + r"\world.ent")
+
+
+def test_observed_world_rejects_an_identical_file_in_another_project(
+    valid_environment: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    prefix = Path(valid_environment["ENFUSION_PROTON_PREFIX"])
+    duplicate_drive = tmp_path / "duplicate-drive"
+    duplicate_project = duplicate_drive / "users" / "steamuser" / "Моя карта"
+    duplicate_project.mkdir(parents=True)
+    (prefix / "dosdevices" / "d:").symlink_to(duplicate_drive, target_is_directory=True)
+    config = ServerConfig.from_env(valid_environment)
+    expected = config.project_host_path.path / "world.ent"
+    expected.touch()
+    duplicate = duplicate_project / "world.ent"
+    duplicate.hardlink_to(expected)
+    assert expected.samefile(duplicate)
+
+    with pytest.raises(PathValidationError, match="observed world path could not be verified"):
+        config.validate_observed_world_path(r"D:\users\steamuser\Моя карта\world.ent")
+
+
+def test_observed_world_reloads_dosdevices_and_rejects_invalid_mapping(
+    valid_environment: dict[str, str],
+) -> None:
+    config = ServerConfig.from_env(valid_environment)
+    (config.project_host_path.path / "world.ent").touch()
+    mapping = config.proton_prefix.path / "dosdevices" / "c:"
+    mapping.unlink()
+    mapping.symlink_to(config.proton_prefix.path / "missing-drive", target_is_directory=True)
+
+    with pytest.raises(PathValidationError, match="observed world path could not be verified"):
+        config.validate_observed_world_path(config.project_engine_path.value + r"\world.ent")
 
 
 def test_state_directory_cannot_be_inside_proton_prefix_or_project(

@@ -26,11 +26,34 @@ class EnfusionMCP_TerrainPointRequest : JsonApiStruct
 
 class EnfusionMCP_TerrainSampleRequest : JsonApiStruct
 {
+	string bridgeBuildId;
+	string catalogHash;
+	string worldPath;
+	string worldAbsolutePath;
+	int subscene;
+	string targetLayer;
+	int targetLayerId;
+	string selectedName;
+	string selectedClass;
+	ref array<ref EnfusionMCP_ContextVec3> shapePointsWorld;
 	ref array<ref EnfusionMCP_TerrainPointRequest> points;
 
 	void EnfusionMCP_TerrainSampleRequest()
 	{
+		subscene = -1;
+		targetLayerId = -1;
+		shapePointsWorld = {};
 		points = {};
+		RegV("bridgeBuildId");
+		RegV("catalogHash");
+		RegV("worldPath");
+		RegV("worldAbsolutePath");
+		RegV("subscene");
+		RegV("targetLayer");
+		RegV("targetLayerId");
+		RegV("selectedName");
+		RegV("selectedClass");
+		RegV("shapePointsWorld");
 		RegV("points");
 	}
 }
@@ -63,6 +86,11 @@ class EnfusionMCP_TerrainSampleResponse : JsonApiStruct
 	string errorCode;
 	string message;
 	string bridgeProtocolVersion;
+	string bridgeBuildId;
+	string catalogHash;
+	string worldPath;
+	string worldAbsolutePath;
+	int subscene;
 	ref array<ref EnfusionMCP_TerrainSampleItem> m_aResults;
 	ref array<string> m_aWarnings;
 
@@ -72,7 +100,15 @@ class EnfusionMCP_TerrainSampleResponse : JsonApiStruct
 		RegV("errorCode");
 		RegV("message");
 		RegV("bridgeProtocolVersion");
-		bridgeProtocolVersion = "enfusion-mcp-bridge-v1";
+		RegV("bridgeBuildId");
+		RegV("catalogHash");
+		RegV("worldPath");
+		RegV("worldAbsolutePath");
+		RegV("subscene");
+		bridgeProtocolVersion = EnfusionMCP_EditorSnapshot.BRIDGE_PROTOCOL_VERSION;
+		bridgeBuildId = EnfusionMCP_EditorSnapshot.BRIDGE_BUILD_ID;
+		catalogHash = EnfusionMCP_VegetationApply.CATALOG_HASH;
+		subscene = -1;
 		m_aResults = {};
 		m_aWarnings = {};
 	}
@@ -93,25 +129,20 @@ class EnfusionMCP_TerrainSampleResponse : JsonApiStruct
 
 class EnfusionMCP_TerrainSample : NetApiHandler
 {
-	static bool IsFiniteCoordinate(float value)
+	static string CheckSnapshot(
+		WorldEditorAPI api,
+		EnfusionMCP_TerrainSampleRequest req,
+		EnfusionMCP_EditorSnapshot snapshot
+	)
 	{
-		return value == value && Math.AbsFloat(value) <= 1000000.0;
-	}
-
-	static bool IsFiniteVector(vector value)
-	{
-		return IsFiniteCoordinate(value[0])
-			&& IsFiniteCoordinate(value[1])
-			&& IsFiniteCoordinate(value[2]);
-	}
-
-	static bool BoundsAreFiniteAndOrdered(vector boundsMin, vector boundsMax)
-	{
-		return IsFiniteVector(boundsMin)
-			&& IsFiniteVector(boundsMax)
-			&& boundsMin[0] <= boundsMax[0]
-			&& boundsMin[1] <= boundsMax[1]
-			&& boundsMin[2] <= boundsMax[2];
+		string code = snapshot.CheckTarget(
+			api, req.worldPath, req.worldAbsolutePath, req.subscene, req.targetLayer, req.targetLayerId
+		);
+		if (code != "")
+			return code;
+		return snapshot.CheckActiveSelection(
+			api, req.targetLayerId, req.selectedName, req.selectedClass, req.shapePointsWorld
+		);
 	}
 
 	static void Fail(EnfusionMCP_TerrainSampleResponse response, string code, string text)
@@ -119,6 +150,7 @@ class EnfusionMCP_TerrainSample : NetApiHandler
 		response.status = "error";
 		response.errorCode = code;
 		response.message = text;
+		response.m_aResults.Clear();
 	}
 
 	override JsonApiStruct GetRequest()
@@ -135,6 +167,16 @@ class EnfusionMCP_TerrainSample : NetApiHandler
 			Fail(response, "INVALID_REQUEST", "points array is required");
 			return response;
 		}
+		if (typedRequest.bridgeBuildId != response.bridgeBuildId)
+		{
+			Fail(response, "BRIDGE_BUILD_MISMATCH", "Python and bridge build IDs differ");
+			return response;
+		}
+		if (typedRequest.catalogHash != response.catalogHash)
+		{
+			Fail(response, "CATALOG_MISMATCH", "Python and bridge catalog hashes differ");
+			return response;
+		}
 		if (typedRequest.points.Count() < 1 || typedRequest.points.Count() > 1000)
 		{
 			Fail(response, "INVALID_CARDINALITY", "points count must be between 1 and 1000");
@@ -144,7 +186,8 @@ class EnfusionMCP_TerrainSample : NetApiHandler
 		for (int validationIndex = 0; validationIndex < typedRequest.points.Count(); validationIndex++)
 		{
 			EnfusionMCP_TerrainPointRequest requestedPoint = typedRequest.points[validationIndex];
-			if (!requestedPoint || !IsFiniteCoordinate(requestedPoint.x) || !IsFiniteCoordinate(requestedPoint.z))
+			if (!requestedPoint || !EnfusionMCP_EditorSnapshot.IsFiniteCoordinate(requestedPoint.x)
+				|| !EnfusionMCP_EditorSnapshot.IsFiniteCoordinate(requestedPoint.z))
 			{
 				Fail(response, "INVALID_COORDINATE", "all X/Z values must be finite and bounded");
 				return response;
@@ -164,6 +207,19 @@ class EnfusionMCP_TerrainSample : NetApiHandler
 			return response;
 		}
 
+		BaseWorld world = api.GetWorld();
+		EnfusionMCP_EditorSnapshot snapshot = new EnfusionMCP_EditorSnapshot();
+		string code = CheckSnapshot(api, typedRequest, snapshot);
+		if (code != "")
+		{
+			Fail(response, code, EnfusionMCP_EditorSnapshot.DescribeFailure(code));
+			return response;
+		}
+		if (!world)
+		{
+			Fail(response, "WORLD_UNAVAILABLE", EnfusionMCP_EditorSnapshot.DescribeFailure("WORLD_UNAVAILABLE"));
+			return response;
+		}
 		vector boundsMin;
 		vector boundsMax;
 		if (!worldEditor.GetTerrainBounds(boundsMin, boundsMax))
@@ -171,18 +227,12 @@ class EnfusionMCP_TerrainSample : NetApiHandler
 			Fail(response, "TERRAIN_UNAVAILABLE", "Terrain bounds are unavailable");
 			return response;
 		}
-		if (!BoundsAreFiniteAndOrdered(boundsMin, boundsMax))
+		if (!EnfusionMCP_EditorSnapshot.BoundsAreFiniteAndOrdered(boundsMin, boundsMax))
 		{
 			Fail(response, "INVALID_TERRAIN_BOUNDS", "Terrain bounds are non-finite or unordered");
 			return response;
 		}
 
-		BaseWorld world = api.GetWorld();
-		if (!world)
-		{
-			Fail(response, "WORLD_UNAVAILABLE", "WorldEditor world is unavailable");
-			return response;
-		}
 		for (int i = 0; i < typedRequest.points.Count(); i++)
 		{
 			EnfusionMCP_TerrainPointRequest inputPoint = typedRequest.points[i];
@@ -196,25 +246,25 @@ class EnfusionMCP_TerrainSample : NetApiHandler
 			{
 				float terrainY;
 				if (api.TryGetTerrainSurfaceY(inputPoint.x, inputPoint.z, terrainY)
-					&& IsFiniteCoordinate(terrainY))
+					&& EnfusionMCP_EditorSnapshot.IsFiniteCoordinate(terrainY))
 				{
 					vector normalPosition = Vector(inputPoint.x, terrainY, inputPoint.z);
 					vector normal = SCR_TerrainHelper.GetTerrainNormal(normalPosition, world);
 					float normalLength = Math.Sqrt(
 						normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]
 					);
-					if (IsFiniteVector(normalPosition)
+					if (EnfusionMCP_EditorSnapshot.IsFiniteVector(normalPosition)
 						&& Math.AbsFloat(normalPosition[1] - terrainY) <= 0.05
-						&& IsFiniteVector(normal)
-						&& IsFiniteCoordinate(normalLength)
+						&& EnfusionMCP_EditorSnapshot.IsFiniteVector(normal)
+						&& EnfusionMCP_EditorSnapshot.IsFiniteCoordinate(normalLength)
 						&& normalLength > 0.000001)
 					{
 						float normalizedX = normal[0] / normalLength;
 						float normalizedY = normal[1] / normalLength;
 						float normalizedZ = normal[2] / normalLength;
-						if (IsFiniteCoordinate(normalizedX)
-							&& IsFiniteCoordinate(normalizedY)
-							&& IsFiniteCoordinate(normalizedZ))
+						if (EnfusionMCP_EditorSnapshot.IsFiniteCoordinate(normalizedX)
+							&& EnfusionMCP_EditorSnapshot.IsFiniteCoordinate(normalizedY)
+							&& EnfusionMCP_EditorSnapshot.IsFiniteCoordinate(normalizedZ))
 						{
 							item.terrainY = terrainY;
 							item.normalX = normalizedX;
@@ -233,6 +283,20 @@ class EnfusionMCP_TerrainSample : NetApiHandler
 			Fail(response, "CARDINALITY_MISMATCH", "result order/cardinality could not be preserved");
 			return response;
 		}
+		if (api != worldEditor.GetApi() || world != api.GetWorld())
+		{
+			Fail(response, "STALE_WORLD", EnfusionMCP_EditorSnapshot.DescribeFailure("STALE_WORLD"));
+			return response;
+		}
+		code = CheckSnapshot(api, typedRequest, snapshot);
+		if (code != "")
+		{
+			Fail(response, code, EnfusionMCP_EditorSnapshot.DescribeFailure(code));
+			return response;
+		}
+		response.worldPath = snapshot.worldPath;
+		response.worldAbsolutePath = snapshot.worldAbsolutePath;
+		response.subscene = snapshot.subscene;
 		response.status = "ok";
 		response.errorCode = "";
 		response.message = "Terrain sampled without changing Workbench state";

@@ -9,10 +9,10 @@
  * UNVERIFIED_LIVE until ValidateScripts and the explicit live acceptance flow.
  * APIFunc: EnfusionMCP_VegetationApply
  *
- * The compiled production allowlist is intentionally empty at Checkpoint C,
- * and MUTATION_IMPLEMENTATION_VALIDATED is independently false. Create remains
- * unreachable until the catalog is permissioned and the implementation has
- * compiled and passed the explicit live create/reconcile/Undo validation flow.
+ * The default build has an empty allowlist and a closed create gate. Reviewed
+ * candidates can supply an exact catalog and enable create at build time for
+ * controlled testing. Live create, reconciliation and Undo qualification are
+ * required before release.
  */
 
 class EnfusionMCP_VegetationApplyRequest : JsonApiStruct
@@ -23,8 +23,13 @@ class EnfusionMCP_VegetationApplyRequest : JsonApiStruct
 	string bridgeBuildId;
 	string catalogHash;
 	string worldPath;
+	string worldAbsolutePath;
 	int subscene;
 	string targetLayer;
+	int targetLayerId;
+	string selectedName;
+	string selectedClass;
+	ref array<ref EnfusionMCP_ContextVec3> shapePointsWorld;
 	int count;
 	float minSpacingM;
 	float maxSlopeDeg;
@@ -43,15 +48,22 @@ class EnfusionMCP_VegetationApplyRequest : JsonApiStruct
 	{
 		// Zero is valid for these fields, so use invalid missing-value sentinels.
 		subscene = -1;
+		targetLayerId = -1;
 		maxSlopeDeg = -1.0;
+		shapePointsWorld = {};
 		RegV("mode");
 		RegV("planId");
 		RegV("operationId");
 		RegV("bridgeBuildId");
 		RegV("catalogHash");
 		RegV("worldPath");
+		RegV("worldAbsolutePath");
 		RegV("subscene");
 		RegV("targetLayer");
+		RegV("targetLayerId");
+		RegV("selectedName");
+		RegV("selectedClass");
+		RegV("shapePointsWorld");
 		RegV("count");
 		RegV("minSpacingM");
 		RegV("maxSlopeDeg");
@@ -109,9 +121,9 @@ class EnfusionMCP_VegetationApplyResponse : JsonApiStruct
 		RegV("matchingCount");
 		RegV("createdCount");
 		RegV("rollbackVerified");
-		bridgeProtocolVersion = "enfusion-mcp-bridge-v1";
-		bridgeBuildId = "enfusion-mcp-bridge-v1-map-agnostic";
-		catalogHash = "fe7a5214aebc0cfc171d5b0b218fddeb43c75303a5ae94cc77457c8b7334ee06";
+		bridgeProtocolVersion = EnfusionMCP_EditorSnapshot.BRIDGE_PROTOCOL_VERSION;
+		bridgeBuildId = EnfusionMCP_EditorSnapshot.BRIDGE_BUILD_ID;
+		catalogHash = EnfusionMCP_VegetationApply.CATALOG_HASH;
 		state = "REJECTED";
 		m_aEntityNames = {};
 	}
@@ -125,12 +137,65 @@ class EnfusionMCP_VegetationApplyResponse : JsonApiStruct
 	}
 }
 
+class EnfusionMCP_VegetationInventoryEntry
+{
+	int multiplicity;
+	IEntitySource uniqueSource;
+}
+
+// One observation of the editor. Only the exact watched names occupy the map.
+class EnfusionMCP_VegetationInventory
+{
+	protected ref map<string, ref EnfusionMCP_VegetationInventoryEntry> entries;
+	int editorEntityCount;
+	bool foundTrackedName;
+
+	void EnfusionMCP_VegetationInventory(notnull array<string> names)
+	{
+		entries = new map<string, ref EnfusionMCP_VegetationInventoryEntry>();
+		foreach (string name : names)
+			TrackName(name);
+	}
+
+	void TrackName(string name)
+	{
+		if (name != "" && !entries.Contains(name))
+			entries.Insert(name, new EnfusionMCP_VegetationInventoryEntry());
+	}
+
+	EnfusionMCP_VegetationInventoryEntry Find(string name)
+	{
+		return entries.Get(name);
+	}
+
+	bool Scan(WorldEditorAPI api, set<IEntitySource> removedSources = null)
+	{
+		editorEntityCount = api.GetEditorEntityCount();
+		if (editorEntityCount < 0)
+			return false;
+		for (int entityIndex = 0; entityIndex < editorEntityCount; entityIndex++)
+		{
+			IEntitySource candidate = api.GetEditorEntity(entityIndex);
+			if (!candidate || (removedSources && removedSources.Contains(candidate)))
+				return false;
+			EnfusionMCP_VegetationInventoryEntry entry = Find(candidate.GetName());
+			if (!entry)
+				continue;
+			foundTrackedName = true;
+			entry.multiplicity++;
+			if (entry.multiplicity == 1)
+				entry.uniqueSource = candidate;
+			else
+				entry.uniqueSource = null;
+		}
+		return api.GetEditorEntityCount() == editorEntityCount;
+	}
+}
+
 class EnfusionMCP_VegetationApply : NetApiHandler
 {
-	static const string BRIDGE_BUILD_ID = "enfusion-mcp-bridge-v1-map-agnostic";
 	static const string CATALOG_HASH = "fe7a5214aebc0cfc171d5b0b218fddeb43c75303a5ae94cc77457c8b7334ee06";
-	// This gate must remain false until the staged source compiles and the exact
-	// create/reconcile/Undo workflow is explicitly validated in live Workbench.
+	// This build-time switch enables create independently of catalog membership.
 	static const bool MUTATION_IMPLEMENTATION_VALIDATED = false;
 	static const float DEG_TO_RAD = 0.017453292519943295;
 	static const float TRANSFORM_EPSILON = 0.01;
@@ -159,15 +224,6 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 		return IsFiniteBounded(value[0])
 			&& IsFiniteBounded(value[1])
 			&& IsFiniteBounded(value[2]);
-	}
-
-	static bool BoundsAreFiniteAndOrdered(vector boundsMin, vector boundsMax)
-	{
-		return IsFiniteVector(boundsMin)
-			&& IsFiniteVector(boundsMax)
-			&& boundsMin[0] <= boundsMax[0]
-			&& boundsMin[1] <= boundsMax[1]
-			&& boundsMin[2] <= boundsMax[2];
 	}
 
 	static float CircularYawDifference(float first, float second)
@@ -228,9 +284,10 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 
 	static bool IsAllowedPrefab(string prefab)
 	{
-		// Exact production allowlist is intentionally empty at Checkpoint C.
-		// Never replace this with Contains(), IndexOf(), a glob, or client input.
+		// The default build has no approved prefabs. Candidate catalogs use exact resource equality.
+		// BEGIN GENERATED VEGETATION ALLOWLIST
 		return false;
+		// END GENERATED VEGETATION ALLOWLIST
 	}
 
 	static bool CardinalityIsExact(EnfusionMCP_VegetationApplyRequest req)
@@ -286,61 +343,28 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 		return true;
 	}
 
-	static int CountEntitiesByName(WorldEditorAPI api, string name, out IEntitySource uniqueEntity)
-	{
-		uniqueEntity = null;
-		int matchingNames = 0;
-		int editorEntityCount = api.GetEditorEntityCount();
-		for (int entityIndex = 0; entityIndex < editorEntityCount; entityIndex++)
-		{
-			IEntitySource candidate = api.GetEditorEntity(entityIndex);
-			if (!candidate || candidate.GetName() != name)
-				continue;
-			matchingNames++;
-			if (matchingNames == 1)
-				uniqueEntity = candidate;
-			else
-				uniqueEntity = null;
-		}
-		return matchingNames;
-	}
-
-	static bool EntityNamesAreAbsent(WorldEditorAPI api, notnull array<string> createdNames)
-	{
-		for (int verifyIndex = 0; verifyIndex < createdNames.Count(); verifyIndex++)
-		{
-			IEntitySource ignoredEntity;
-			if (CountEntitiesByName(api, createdNames[verifyIndex], ignoredEntity) != 0)
-				return false;
-		}
-		return true;
-	}
-
-	static bool EntitySourcesAreAbsent(
+	static bool CleanupCreated(
 		WorldEditorAPI api,
-		notnull array<IEntitySource> created
+		notnull array<IEntitySource> created,
+		EnfusionMCP_VegetationInventory rollbackInventory
 	)
-	{
-		int editorEntityCount = api.GetEditorEntityCount();
-		for (int entityIndex = 0; entityIndex < editorEntityCount; entityIndex++)
-		{
-			IEntitySource candidate = api.GetEditorEntity(entityIndex);
-			for (int createdIndex = 0; createdIndex < created.Count(); createdIndex++)
-			{
-				if (candidate && candidate == created[createdIndex])
-					return false;
-			}
-		}
-		return true;
-	}
-
-	static bool CleanupCreated(WorldEditorAPI api, notnull array<IEntitySource> created)
 	{
 		bool deleted = true;
 		for (int i = created.Count() - 1; i >= 0; i--)
 		{
-			if (!created[i] || !api.DeleteEntity(created[i]))
+			IEntitySource source = created[i];
+			if (!source)
+			{
 				deleted = false;
+				continue;
+			}
+			rollbackInventory.TrackName(source.GetName());
+			if (!api.DeleteEntity(source))
+			{
+				deleted = false;
+				if (source)
+					rollbackInventory.TrackName(source.GetName());
+			}
 		}
 		return deleted;
 	}
@@ -349,20 +373,40 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 		WorldEditorAPI api,
 		EnfusionMCP_VegetationApplyRequest req,
 		int layerId,
+		EnfusionMCP_VegetationInventory inventory,
 		out int matchingCount
 	)
 	{
 		matchingCount = 0;
 		for (int verifyIndex = 0; verifyIndex < req.count; verifyIndex++)
 		{
-			IEntitySource uniqueEntity;
-			if (CountEntitiesByName(api, req.entityNames[verifyIndex], uniqueEntity) != 1)
-				return false;
-			if (!EntityMatches(api, uniqueEntity, req, verifyIndex, layerId))
-				return false;
-			matchingCount++;
+			EnfusionMCP_VegetationInventoryEntry entry = inventory.Find(req.entityNames[verifyIndex]);
+			if (entry && entry.multiplicity == 1 && EntityMatches(api, entry.uniqueSource, req, verifyIndex, layerId))
+				matchingCount++;
 		}
 		return matchingCount == req.count;
+	}
+
+	static string CheckTarget(
+		WorldEditorAPI api,
+		EnfusionMCP_VegetationApplyRequest req,
+		EnfusionMCP_EditorSnapshot snapshot
+	)
+	{
+		return snapshot.CheckTarget(
+			api, req.worldPath, req.worldAbsolutePath, req.subscene, req.targetLayer, req.targetLayerId
+		);
+	}
+
+	static bool IsSameTarget(
+		WorldEditor worldEditor,
+		WorldEditorAPI api,
+		BaseWorld world,
+		EnfusionMCP_VegetationApplyRequest req,
+		EnfusionMCP_EditorSnapshot snapshot
+	)
+	{
+		return api == worldEditor.GetApi() && world == api.GetWorld() && CheckTarget(api, req, snapshot) == "";
 	}
 
 	override JsonApiStruct GetRequest()
@@ -395,7 +439,7 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 			Fail(response, "INVALID_OPERATION_ID", "planId or operationId is not canonical");
 			return response;
 		}
-		if (req.bridgeBuildId != BRIDGE_BUILD_ID)
+		if (req.bridgeBuildId != response.bridgeBuildId)
 		{
 			Fail(response, "BRIDGE_BUILD_MISMATCH", "Python and bridge build IDs differ");
 			return response;
@@ -405,7 +449,17 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 			Fail(response, "CATALOG_MISMATCH", "Python and bridge catalog hashes differ");
 			return response;
 		}
-		if (req.worldPath == "")
+		// Keep create closed before inspecting the editor, including existing batches.
+		if (req.mode == "create" && !MUTATION_IMPLEMENTATION_VALIDATED)
+		{
+			Fail(
+				response,
+				"MUTATION_IMPLEMENTATION_UNVALIDATED",
+				"Create is disabled in this bridge build"
+			);
+			return response;
+		}
+		if (req.worldPath == "" || req.worldPath.Length() > EnfusionMCP_EditorSnapshot.MAX_WORLD_PATH_LENGTH)
 		{
 			Fail(response, "INVALID_WORLD", "Request must identify the world used for planning");
 			return response;
@@ -429,7 +483,7 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 		{
 			if (!IsAllowedPrefab(req.prefabs[validationIndex]))
 			{
-				Fail(response, "CATALOG_NOT_READY", "Production vegetation allowlist is empty/unverified");
+				Fail(response, "CATALOG_NOT_READY", "Requested prefab is outside this build's exact allowlist");
 				return response;
 			}
 			if (req.entityNames[validationIndex] != ExpectedEntityName(req.planId, validationIndex))
@@ -459,51 +513,70 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 			return response;
 		}
 
-		string actualWorld;
-		api.GetWorldPath(actualWorld);
-		// Plans are bound to the exact open world and subscene, regardless of map.
-		if (actualWorld != req.worldPath || api.GetCurrentSubScene() != req.subscene)
+		BaseWorld world = api.GetWorld();
+		EnfusionMCP_EditorSnapshot snapshot = new EnfusionMCP_EditorSnapshot();
+		string code = CheckTarget(api, req, snapshot);
+		if (code != "")
 		{
-			Fail(response, "STALE_WORLD", "World or subscene changed after planning");
+			Fail(response, code, EnfusionMCP_EditorSnapshot.DescribeFailure(code));
 			return response;
 		}
-
-		int layerId = api.GetSubsceneLayerId(req.subscene, req.targetLayer);
-		if (layerId < 0 || api.GetSubsceneLayerPath(req.subscene, layerId) != req.targetLayer)
+		int layerId = req.targetLayerId;
+		if (req.mode == "create")
 		{
-			Fail(response, "LAYER_NOT_FOUND", "Exact root-level target layer does not exist");
-			return response;
+			code = snapshot.CheckActiveSelection(
+				api, layerId, req.selectedName, req.selectedClass, req.shapePointsWorld
+			);
+			if (code != "")
+			{
+				Fail(response, code, EnfusionMCP_EditorSnapshot.DescribeFailure(code));
+				return response;
+			}
 		}
 
-		// A partial view during an edit action or Undo/Redo must never be used to
-		// resolve the durable operation or release the target-wide safety fence.
-		if (api.IsDoingEditAction() || api.UndoOrRedoIsRestoring())
+		// Reconciliation uses only the common target and stable-editor checks.
+		EnfusionMCP_VegetationInventory inventory = new EnfusionMCP_VegetationInventory(req.entityNames);
+		if (!inventory.Scan(api))
 		{
-			Fail(response, "EDITOR_BUSY", "Entity reconciliation requires a stable editor state");
+			Fail(response, "EDITOR_BUSY", "Entity inventory is incomplete or changed");
 			return response;
 		}
-
-		// Reconciliation stops after common identity/world/subscene/layer and
-		// stable-editor checks. Layer locks and changed terrain do not hide an
-		// otherwise stable deterministic batch from read-only reconciliation.
 		int presentCount = 0;
+		int matchingCount = 0;
 		bool entityConflict = false;
 		for (int existingIndex = 0; existingIndex < req.count; existingIndex++)
 		{
-			IEntitySource existing;
-			int nameMultiplicity = CountEntitiesByName(
-				api,
-				req.entityNames[existingIndex],
-				existing
-			);
-			if (nameMultiplicity == 0)
+			EnfusionMCP_VegetationInventoryEntry entry = inventory.Find(req.entityNames[existingIndex]);
+			if (!entry)
+			{
+				Fail(response, "EDITOR_BUSY", "Entity inventory is incomplete");
+				return response;
+			}
+			if (entry.multiplicity == 0)
 				continue;
-			presentCount += nameMultiplicity;
-			if (nameMultiplicity == 1 && EntityMatches(api, existing, req, existingIndex, layerId))
-				response.matchingCount++;
+			presentCount += entry.multiplicity;
+			if (entry.multiplicity == 1 && EntityMatches(api, entry.uniqueSource, req, existingIndex, layerId))
+				matchingCount++;
 			else
 				entityConflict = true;
 		}
+		if (api != worldEditor.GetApi() || world != api.GetWorld())
+		{
+			Fail(response, "STALE_WORLD", EnfusionMCP_EditorSnapshot.DescribeFailure("STALE_WORLD"));
+			return response;
+		}
+		code = CheckTarget(api, req, snapshot);
+		if (code != "")
+		{
+			Fail(response, code, EnfusionMCP_EditorSnapshot.DescribeFailure(code));
+			return response;
+		}
+		if (api.GetEditorEntityCount() != inventory.editorEntityCount)
+		{
+			Fail(response, "EDITOR_BUSY", "Entity inventory changed during inspection");
+			return response;
+		}
+		response.matchingCount = matchingCount;
 		if (entityConflict)
 		{
 			Fail(response, "ENTITY_CONFLICT", "A deterministic entity exists with changed data", "CHANGED");
@@ -531,18 +604,6 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 			return response;
 		}
 
-		// Hard compile/live safety gate. Every create request fails before any
-		// create-only editor-state, terrain, spacing, or mutation operation.
-		if (!MUTATION_IMPLEMENTATION_VALIDATED)
-		{
-			Fail(
-				response,
-				"MUTATION_IMPLEMENTATION_UNVALIDATED",
-				"Create mutation is disabled until live implementation validation succeeds"
-			);
-			return response;
-		}
-
 		if (!IsFiniteBounded(req.minSpacingM) || req.minSpacingM <= 0
 			|| !IsFiniteBounded(req.maxSlopeDeg) || req.maxSlopeDeg < 0 || req.maxSlopeDeg >= 90
 			|| !IsFiniteBounded(req.scaleMin) || !IsFiniteBounded(req.scaleMax)
@@ -561,27 +622,6 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 			}
 		}
 
-		if (api.IsGameMode())
-		{
-			Fail(response, "EDIT_MODE_REQUIRED", "WorldEditor must be in normal edit mode");
-			return response;
-		}
-		if (api.IsPrefabEditMode())
-		{
-			Fail(response, "PREFAB_MODE_FORBIDDEN", "Prefab edit mode is forbidden");
-			return response;
-		}
-		if (api.IsDoingEditAction() || api.UndoOrRedoIsRestoring())
-		{
-			Fail(response, "EDITOR_BUSY", "Another edit action or Undo/Redo is active");
-			return response;
-		}
-		if (api.IsEntityLayerLockedHierarchy(req.subscene, layerId))
-		{
-			Fail(response, "LAYER_LOCKED", "Target layer or its parent hierarchy is locked");
-			return response;
-		}
-
 		vector boundsMin;
 		vector boundsMax;
 		if (!worldEditor.GetTerrainBounds(boundsMin, boundsMax))
@@ -589,15 +629,9 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 			Fail(response, "TERRAIN_UNAVAILABLE", "Terrain bounds are unavailable");
 			return response;
 		}
-		if (!BoundsAreFiniteAndOrdered(boundsMin, boundsMax))
+		if (!EnfusionMCP_EditorSnapshot.BoundsAreFiniteAndOrdered(boundsMin, boundsMax))
 		{
 			Fail(response, "INVALID_TERRAIN_BOUNDS", "Terrain bounds are non-finite or unordered");
-			return response;
-		}
-		BaseWorld world = api.GetWorld();
-		if (!world)
-		{
-			Fail(response, "WORLD_UNAVAILABLE", "WorldEditor world is unavailable");
 			return response;
 		}
 		float minimumNormalY = Math.Cos(req.maxSlopeDeg * DEG_TO_RAD);
@@ -651,14 +685,38 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 			}
 		}
 
+		if (api != worldEditor.GetApi() || world != api.GetWorld())
+		{
+			Fail(response, "STALE_WORLD", EnfusionMCP_EditorSnapshot.DescribeFailure("STALE_WORLD"));
+			return response;
+		}
+		if (api.GetEditorEntityCount() != inventory.editorEntityCount)
+		{
+			Fail(response, "EDITOR_BUSY", "Entity inventory changed before create");
+			return response;
+		}
+		// Track every intended name before attempting creation, including null results.
+		EnfusionMCP_VegetationInventory rollbackInventory = new EnfusionMCP_VegetationInventory(req.entityNames);
+		array<IEntitySource> created = {};
+		set<IEntitySource> createdSources = new set<IEntitySource>();
+		code = CheckTarget(api, req, snapshot);
+		if (code == "")
+		{
+			code = snapshot.CheckActiveSelection(
+				api, layerId, req.selectedName, req.selectedClass, req.shapePointsWorld
+			);
+		}
+		if (code != "")
+		{
+			Fail(response, code, EnfusionMCP_EditorSnapshot.DescribeFailure(code));
+			return response;
+		}
 		if (!api.BeginEntityAction("EnfusionMCP vegetation " + req.planId.Substring(0, 12)))
 		{
 			Fail(response, "BEGIN_ACTION_FAILED", "BeginEntityAction returned false");
 			return response;
 		}
 
-		array<IEntitySource> created = {};
-		array<string> createdNames = {};
 		bool createFailed = false;
 		for (int createIndex = 0; createIndex < req.count; createIndex++)
 		{
@@ -678,18 +736,21 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 			}
 			// The current entity immediately joins cleanup responsibility.
 			created.Insert(source);
-			createdNames.Insert(source.GetName());
+			createdSources.Insert(source);
+			rollbackInventory.TrackName(source.GetName());
 			response.m_aEntityNames.Insert(req.entityNames[createIndex]);
 			response.createdCount++;
 
 			if (source.GetName() != req.entityNames[createIndex])
 			{
-				if (!api.RenameEntity(source, req.entityNames[createIndex]))
+				bool renamed = api.RenameEntity(source, req.entityNames[createIndex]);
+				if (source)
+					rollbackInventory.TrackName(source.GetName());
+				if (!renamed || !source)
 				{
 					createFailed = true;
 					break;
 				}
-				createdNames.Insert(source.GetName());
 			}
 			// Follow the official SampleWorldEditorTool: create at zero rotation,
 			// then write the Y-axis source property for yaw. This avoids mixing
@@ -732,7 +793,7 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 
 		if (createFailed)
 		{
-			bool cleanupSucceeded = CleanupCreated(api, created);
+			bool cleanupSucceeded = CleanupCreated(api, created, rollbackInventory);
 			bool actionEnded = api.EndEntityAction("EnfusionMCP vegetation rollback");
 			if (!actionEnded)
 			{
@@ -740,11 +801,17 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 				Fail(response, "UNKNOWN_OUTCOME", "Create failed and the editor action did not end", "UNKNOWN");
 				return response;
 			}
-			bool absentAfterEnd = EntityNamesAreAbsent(api, createdNames);
-			bool sourcesAbsentAfterEnd = EntitySourcesAreAbsent(api, created);
-			response.rollbackVerified = cleanupSucceeded && absentAfterEnd && sourcesAbsentAfterEnd;
+			bool rollbackObserved = IsSameTarget(worldEditor, api, world, req, snapshot)
+				&& rollbackInventory.Scan(api, createdSources)
+				&& IsSameTarget(worldEditor, api, world, req, snapshot)
+				&& rollbackInventory.editorEntityCount == inventory.editorEntityCount
+				&& api.GetEditorEntityCount() == rollbackInventory.editorEntityCount
+				&& !rollbackInventory.foundTrackedName;
+			response.rollbackVerified = cleanupSucceeded && rollbackObserved;
 			if (response.rollbackVerified)
 				Fail(response, "CREATE_FAILED", "Create failed and rollback was verified", "ROLLBACK_VERIFIED");
+			else if (response.createdCount == 0)
+				Fail(response, "UNKNOWN_OUTCOME", "Create returned no source and rollback could not be verified", "UNKNOWN");
 			else
 				Fail(response, "ROLLBACK_FAILED", "Create failed and full rollback was not proven", "ROLLBACK_FAILED");
 			return response;
@@ -758,8 +825,20 @@ class EnfusionMCP_VegetationApply : NetApiHandler
 			return response;
 		}
 
-		int postEndMatchingCount;
-		if (!VerifyExactBatch(api, req, layerId, postEndMatchingCount))
+		EnfusionMCP_VegetationInventory postEndInventory = new EnfusionMCP_VegetationInventory(req.entityNames);
+		int postEndMatchingCount = 0;
+		bool postEndMatches = false;
+		if (IsSameTarget(worldEditor, api, world, req, snapshot) && postEndInventory.Scan(api))
+		{
+			postEndMatches = VerifyExactBatch(api, req, layerId, postEndInventory, postEndMatchingCount);
+			if (!IsSameTarget(worldEditor, api, world, req, snapshot)
+				|| api.GetEditorEntityCount() != postEndInventory.editorEntityCount)
+			{
+				postEndMatches = false;
+				postEndMatchingCount = 0;
+			}
+		}
+		if (!postEndMatches)
 		{
 			response.matchingCount = postEndMatchingCount;
 			response.rollbackVerified = false;

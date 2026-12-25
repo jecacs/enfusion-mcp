@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,10 +12,10 @@ from typing import Final, Literal, cast
 from enfusion_mcp.path_types import (
     EnginePath,
     HostPath,
-    PathMappingError,
     PathValidationError,
     ProtonPathMapper,
     ResourceName,
+    WinePath,
 )
 
 PLATFORM_MODE: Final = "native-linux-proton"
@@ -22,6 +23,7 @@ STEAM_TOOLS_APP_ID: Final = "1874910"
 WORKBENCH_HOST: Final = "127.0.0.1"
 WORKBENCH_PORT: Final = "5775"
 SAFE_MODE: Final = "1"
+_BRIDGE_WORLD_PATH_LIMIT: Final = 512
 
 REQUIRED_ENVIRONMENT: Final[tuple[str, ...]] = (
     "ENFUSION_PLATFORM_MODE",
@@ -176,6 +178,10 @@ class ServerConfig:
             raise ConfigurationError("project_engine_path", "must be an EnginePath")
         if type(self.allowed_world) is not ResourceName:
             raise ConfigurationError("allowed_world", "must be a ResourceName")
+        if len(self.allowed_world.value) > _BRIDGE_WORLD_PATH_LIMIT:
+            raise ConfigurationError(
+                "allowed_world", f"must be at most {_BRIDGE_WORLD_PATH_LIMIT} characters"
+            )
         if type(self.state_dir) is not HostPath:
             raise ConfigurationError("state_dir", "must be a HostPath")
 
@@ -194,17 +200,23 @@ class ServerConfig:
         if _is_relative_to(state_dir.path, project_host_path.path):
             raise ConfigurationError("state_dir", "must be outside the active project")
         try:
-            mapped = ProtonPathMapper(
-                proton_prefix,
-                project_root=project_host_path,
-            ).host_to_wine(project_host_path)
-        except (PathMappingError, PathValidationError, TypeError) as error:
+            mapper = ProtonPathMapper(proton_prefix, project_root=project_host_path)
+            preferred_path = mapper.host_to_wine(project_host_path)
+        except PathValidationError as error:
             raise ConfigurationError("proton_prefix", str(error)) from error
-        if mapped.value != self.project_engine_path.value:
+        mismatch = "does not map to project_host_path through Proton dosdevices"
+        try:
+            mapped_project = mapper.wine_to_host(
+                WinePath(self.project_engine_path.value), strict=True
+            )
+        except PathValidationError as error:
+            raise ConfigurationError("project_engine_path", f"{mismatch}: {error}") from error
+        if mapped_project != project_host_path:
             raise ConfigurationError(
                 "project_engine_path",
-                "does not map to project_host_path through Proton dosdevices",
+                mismatch,
             )
+        object.__setattr__(self, "project_engine_path", EnginePath(preferred_path.value))
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> ServerConfig:
@@ -238,41 +250,45 @@ class ServerConfig:
         except (PathValidationError, TypeError) as error:
             raise ConfigurationError("ENFUSION_ALLOWED_WORLD", str(error)) from error
 
-        if _is_relative_to(state_dir.path, proton_prefix.path):
-            raise ConfigurationError(
-                "ENFUSION_STATE_DIR",
-                "state directory must be outside the Proton prefix",
-            )
-        if _is_relative_to(state_dir.path, project_host_path.path):
-            raise ConfigurationError(
-                "ENFUSION_STATE_DIR",
-                "state directory must be outside the active project",
-            )
-
         try:
-            mapper = ProtonPathMapper(proton_prefix, project_root=project_host_path)
-            mapped_project = mapper.host_to_wine(project_host_path)
-        except (PathMappingError, PathValidationError, TypeError) as error:
-            raise ConfigurationError("ENFUSION_PROTON_PREFIX", str(error)) from error
-        if mapped_project.value != project_engine_path.value:
-            raise ConfigurationError(
-                "ENFUSION_PROJECT_ENGINE_PATH",
-                "does not map to ENFUSION_PROJECT_HOST_PATH through Proton dosdevices "
-                f"(expected {mapped_project.value!r})",
+            return cls(
+                platform_mode=PLATFORM_MODE,
+                steam_tools_app_id=cast("Literal[1874910]", int(STEAM_TOOLS_APP_ID)),
+                proton_prefix=proton_prefix,
+                workbench_host=WORKBENCH_HOST,
+                workbench_port=cast("Literal[5775]", int(WORKBENCH_PORT)),
+                project_host_path=project_host_path,
+                project_engine_path=project_engine_path,
+                allowed_world=allowed_world,
+                safe_mode=True,
+                state_dir=state_dir,
             )
+        except ConfigurationError as error:
+            if error.field.startswith("ENFUSION_"):
+                raise
+            raise ConfigurationError(f"ENFUSION_{error.field.upper()}", error.reason) from error
 
-        return cls(
-            platform_mode=PLATFORM_MODE,
-            steam_tools_app_id=cast("Literal[1874910]", int(STEAM_TOOLS_APP_ID)),
-            proton_prefix=proton_prefix,
-            workbench_host=WORKBENCH_HOST,
-            workbench_port=cast("Literal[5775]", int(WORKBENCH_PORT)),
-            project_host_path=project_host_path,
-            project_engine_path=project_engine_path,
-            allowed_world=allowed_world,
-            safe_mode=True,
-            state_dir=state_dir,
-        )
+    def validate_observed_world_path(self, world_absolute_path: str) -> None:
+        """Verify a Workbench-observed absolute world path against this project.
+
+        Accept a drive path with uniform separators and resolve it through the
+        current Proton mappings. The result must identify the exact canonical
+        regular file for the configured resource suffix. Unverified evidence
+        raises ``PathValidationError`` with a path-free message.
+        """
+
+        expected = self.project_host_path.path / self.allowed_world.relative_path
+        try:
+            if type(world_absolute_path) is str and "\\" not in world_absolute_path:
+                world_absolute_path = world_absolute_path.replace("/", "\\")
+            observed = WinePath(world_absolute_path)
+            mapper = ProtonPathMapper(self.proton_prefix, project_root=self.project_host_path)
+            mapped = mapper.wine_to_host(observed, strict=True, require_canonical=True)
+            verified = mapped.path == expected and stat.S_ISREG(mapped.path.lstat().st_mode)
+        except (OSError, TypeError, ValueError):
+            verified = False
+        if not verified:
+            raise PathValidationError("observed world path could not be verified")
 
     @property
     def workbench_address(self) -> tuple[str, int]:

@@ -42,10 +42,35 @@ absent; the server creates it with private permissions. Its parent must exist.
 Keep it outside the addon directory and Proton prefix. The `.state` path below
 the server checkout is suitable when that checkout is separate from both.
 
-Client approval policy should allow the four read-oriented tools according to
-local policy and prompt explicitly for `vegetation_apply`. This is defense in
-depth: the server enforces validation, ledger, and locking even if the host does
-not understand MCP annotations.
+Apply the local read policy to `workbench_status`, `world_context`, and
+`vegetation_catalog`. Configure `vegetation_plan` as an additive write to the
+local ledger and prompt explicitly for `vegetation_apply`. The server enforces
+validation, ledger, and locking independently of the client's approval policy.
+
+## First apply and recovery
+
+1. Call `vegetation_plan` and review the exact stored placements and actual
+   accepted count, including any partial fill. Planning reads Workbench and
+   adds an immutable plan to the shared ledger.
+2. Obtain user approval for that exact plan. Call `vegetation_apply` with its
+   `plan_id` and a new UUID `idempotency_key`. Keep both values. Apply can edit
+   the unsaved world as one Undo batch. The user saves the world manually.
+3. If a durable operation has an unresolved post-send outcome, call
+   `vegetation_apply` directly with the original plan ID and key to reconcile.
+   The original Shape can be deselected. Skip planning and generating a new
+   key during recovery.
+
+If the MCP reply is missing and it is unclear whether a send occurred, use
+[local maintenance inspection](MAINTENANCE.md#inspect-an-operation) with both
+original identifiers before retrying. Read `error` alongside the durable state
+when a reply is available. `PRE_SEND_FAILED` can represent a proven unsent
+request or a proven effect-free bridge rejection. After resolving the reported
+cause, an explicit same-key call on an eligible `PLANNED` or `PRE_SEND_FAILED`
+plan can send a create.
+
+A malformed tool request or unknown tool name returns a JSON-RPC error. A
+known tool's invalid arguments return a tool result with `isError=true` and
+diagnostic text. See the [MCP tools contract](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#error-handling).
 
 If exporting the world resource in a shell for diagnostics, quote the dollar
 sign, for example:

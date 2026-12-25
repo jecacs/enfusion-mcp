@@ -9,8 +9,16 @@ from uuid import UUID
 
 from mcp.server import MCPServer
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+from mcp.server.mcpserver import Context
 from mcp.shared.exceptions import MCPError
-from mcp.types import INVALID_PARAMS, CallToolResult, TextContent, Tool, ToolAnnotations
+from mcp.types import (
+    INVALID_PARAMS,
+    CallToolResult,
+    InputRequiredResult,
+    TextContent,
+    Tool,
+    ToolAnnotations,
+)
 from pydantic import Field
 from pydantic_core import ValidationError
 
@@ -30,11 +38,18 @@ from .models import (
 )
 
 SERVER_INSTRUCTIONS = """Safe Arma Reforger vegetation workflow.
-Always call vegetation_plan before vegetation_apply. Planning does not modify the
-Workbench world, but it stores an immutable control-plane plan in the shared
-ledger. Apply accepts only that stored plan and a UUID idempotency key. Apply
-creates at most 100 entities, never saves the world, and must form one batch that
-the user can later test with one Ctrl+Z. Only the user saves the world manually.
+For a first apply, call vegetation_plan and show the actual placements and count,
+including any partial fill. Get user approval for the exact reviewed plan before
+calling vegetation_apply with its plan ID and a new UUID idempotency key.
+Planning reads Workbench and stores an immutable plan in the local shared ledger.
+Apply can create at most 100 entities as one Undo batch. World saving is manual.
+Keep the original plan ID and UUID. For an unresolved post-send operation, call
+vegetation_apply directly with that pair to reconcile, even if the Shape is no
+longer selected. Skip new planning and new keys during recovery. If the MCP reply
+is missing and the send state is unclear, inspect the binding with the local
+maintenance command first. A PLANNED or PRE_SEND_FAILED plan can send a create on
+an explicit same-key retry if it remains eligible. PRE_SEND_FAILED can also
+record a bridge rejection with proven zero effects.
 MCP annotations are client hints, not a security boundary; the server validates
 every constraint regardless of client behaviour. Do not treat client name,
 session ID, model name, or NET API Client ID as an identity or credential.
@@ -47,7 +62,7 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
     open_world_hint=False,
 )
 
-APPLY_ANNOTATIONS = ToolAnnotations(
+ADDITIVE_WRITE_ANNOTATIONS = ToolAnnotations(
     read_only_hint=False,
     destructive_hint=False,
     idempotent_hint=False,
@@ -64,40 +79,78 @@ _TOOL_INPUT_MODELS: dict[str, type[StrictModel]] = {
 }
 
 
-class StrictToolArgumentsMiddleware:
-    """Validate raw tool JSON before the SDK's coercive function adapter."""
+class ToolEnvelopeMiddleware:
+    """Require an object when the wire envelope supplies arguments."""
 
     async def __call__(
         self,
         ctx: ServerRequestContext[Any, Any],
         call_next: CallNext,
     ) -> HandlerResult:
-        if ctx.method != "tools/call":
-            return await call_next(ctx)
         params = ctx.params
-        if not isinstance(params, Mapping):
-            raise MCPError(INVALID_PARAMS, "tools/call params must be an object")
-        name = params.get("name")
-        model = _TOOL_INPUT_MODELS.get(name) if isinstance(name, str) else None
-        if model is None:
-            return await call_next(ctx)
-        arguments = params.get("arguments", {})
-        try:
-            model.model_validate(arguments)
-        except ValidationError as error:
-            fields = sorted(
-                {".".join(str(part) for part in item["loc"]) for item in error.errors()}
-            )
-            field_text = ", ".join(fields) if fields else "arguments"
-            raise MCPError(
-                INVALID_PARAMS,
-                f"invalid arguments for {name}: {field_text}",
-            ) from error
+        if (
+            ctx.method == "tools/call"
+            and isinstance(params, Mapping)
+            and "arguments" in params
+            and not isinstance(params["arguments"], dict)
+        ):
+            raise MCPError(INVALID_PARAMS, "tools/call arguments must be an object")
         return await call_next(ctx)
+
+
+def _normalize_plan_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    normalized = arguments.copy()
+    for field in ("count", "seed"):
+        value = normalized.get(field)
+        if type(value) is float and value.is_integer():
+            normalized[field] = int(value)
+    palette = normalized.get("palette")
+    if isinstance(palette, list):
+        # A direct Python caller may supply prebuilt models. Validate their
+        # fields even if model_construct/model_copy bypassed their validators.
+        normalized["palette"] = [
+            vars(item) if isinstance(item, PaletteItem) else item for item in palette
+        ]
+    return normalized
+
+
+def _tool_validation_error(name: str, error: ValidationError) -> CallToolResult:
+    messages = [f"Invalid arguments for {name}."]
+    detail_limit = 8
+    issues = error.errors(include_url=False, include_context=False, include_input=False)
+    for issue in issues[:detail_limit]:
+        location = ".".join(str(part) for part in issue["loc"])
+        reason = issue["msg"].removeprefix("Value error, ")[:120]
+        messages.append(f"{location!r:.100} — {reason}" if location else reason)
+    if len(issues) > detail_limit:
+        messages.append(f"{len(issues) - detail_limit} additional argument errors.")
+    return CallToolResult(
+        content=[TextContent(type="text", text="\n".join(messages))],
+        is_error=True,
+    )
 
 
 class SafeMCPServer(MCPServer[None]):
     """MCPServer that publishes the same strict object boundary it enforces."""
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: Context[None, Any] | None = None,
+    ) -> CallToolResult | InputRequiredResult:
+        if type(arguments) is not dict:
+            raise MCPError(INVALID_PARAMS, "tools/call arguments must be an object")
+        model = _TOOL_INPUT_MODELS.get(name)
+        if model is None:
+            raise MCPError(INVALID_PARAMS, "Unknown tool")
+        if model is VegetationPlanInput:
+            arguments = _normalize_plan_arguments(arguments)
+        try:
+            model.model_validate(arguments)
+        except ValidationError as error:
+            return _tool_validation_error(name, error)
+        return await super().call_tool(name, arguments, context)
 
     async def list_tools(self) -> list[Tool]:
         tools = await super().list_tools()
@@ -149,14 +202,14 @@ def create_server(service: ToolService) -> MCPServer[None]:
         version=__version__,
         instructions=SERVER_INSTRUCTIONS,
         log_level="WARNING",
-        middleware=[StrictToolArgumentsMiddleware()],
+        middleware=[ToolEnvelopeMiddleware()],
     )
 
     @mcp.tool(
         name="workbench_status",
         description=(
-            "Read loopback Workbench and World Editor availability. Never starts Steam, "
-            "Proton, or Workbench."
+            "Read Workbench reachability, running modules, and script compilation status. "
+            "Start Steam, Proton, and Workbench manually when needed."
         ),
         annotations=READ_ONLY_ANNOTATIONS,
         structured_output=True,
@@ -167,8 +220,8 @@ def create_server(service: ToolService) -> MCPServer[None]:
     @mcp.tool(
         name="world_context",
         description=(
-            "Read the current world, subscene, root layer, terrain bounds, and exactly selected "
-            "polygon-compatible closed Shape. Never changes selection or world state."
+            "Read the open world and subscene, active layer, terrain bounds, and selected Shape. "
+            "Report project verification, bridge compatibility, and planning blockers."
         ),
         annotations=READ_ONLY_ANNOTATIONS,
         structured_output=True,
@@ -179,7 +232,7 @@ def create_server(service: ToolService) -> MCPServer[None]:
     @mcp.tool(
         name="vegetation_catalog",
         description=(
-            "Return the versioned exact prefab allowlist and its production-readiness status."
+            "Read the versioned exact prefab allowlist, catalog readiness, and create policy."
         ),
         annotations=READ_ONLY_ANNOTATIONS,
         structured_output=True,
@@ -191,9 +244,11 @@ def create_server(service: ToolService) -> MCPServer[None]:
         name="vegetation_plan",
         description=(
             "Read context and one batched terrain sample, deterministically plan at most 100 "
-            "allowlisted entities, and persist an immutable plan. Does not mutate Workbench."
+            "allowlisted entities, and add an immutable plan to the local ledger. Workbench "
+            "access is read-only. Use scale_min <= scale_max and unique palette prefabs. "
+            "Review the actual accepted count, including any partial fill."
         ),
-        annotations=READ_ONLY_ANNOTATIONS,
+        annotations=ADDITIVE_WRITE_ANNOTATIONS,
         structured_output=True,
     )
     async def vegetation_plan(  # noqa: PLR0913, PLR0917 - flat MCP schema is intentional
@@ -225,10 +280,13 @@ def create_server(service: ToolService) -> MCPServer[None]:
     @mcp.tool(
         name="vegetation_apply",
         description=(
-            "Mutate unsaved editor state by applying one previously stored plan as one Undo batch. "
-            "Never saves the world and never automatically retries an uncertain mutation."
+            "Get user approval for the exact reviewed plan before first apply as one Undo "
+            "batch. World saving is manual. Reconcile unresolved post-send results directly "
+            "with the original plan ID and UUID, even with no Shape selected. If an MCP reply "
+            "is missing and send state is unclear, use local maintenance inspection first. "
+            "An eligible PLANNED or PRE_SEND_FAILED plan can send a create on the same key."
         ),
-        annotations=APPLY_ANNOTATIONS,
+        annotations=ADDITIVE_WRITE_ANNOTATIONS,
         structured_output=True,
     )
     async def vegetation_apply(

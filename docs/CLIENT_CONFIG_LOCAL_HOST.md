@@ -43,3 +43,7 @@ Multiple local agents may launch separate processes. They must all use the same
 canonical state directory and target configuration. Model name, prompt, agent
 name, and MCP client/session metadata never participate in authorization or
 operation identity.
+
+Keep the plan ID and UUID available to the next client process. Follow the
+[first apply and recovery workflow](CLIENT_CONFIG_GENERIC.md#first-apply-and-recovery)
+when approving the reviewed plan or recovering a lost response.

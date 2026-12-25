@@ -1,8 +1,9 @@
 # Enfusion MCP
 
 A Python [Model Context Protocol](docs/CLIENT_CONFIG_GENERIC.md) server for
-**Arma Reforger Enfusion Workbench**. Inspect the editor, read world context,
-and prepare deterministic vegetation placements through an MCP client.
+**Arma Reforger Enfusion Workbench**. The goal is to let an agent design,
+build and revise a site from a map author's brief. The first release focuses
+on deterministic vegetation placement.
 
 The target addon and world are configured explicitly. No particular map,
 project name, or author-specific filesystem layout is required.
@@ -13,13 +14,31 @@ is empty and a separate bridge mutation gate is disabled. Live vegetation
 planning and creation therefore remain unavailable until the catalog and
 bridge have been validated in Workbench. See [current limitations](#safety-and-current-limitations).
 
+## Documentation
+
+**Continuing development?** Read [AGENTS.md](AGENTS.md), then
+[the latest handoff](docs/HANDOFF.md). It records the outstanding step,
+the working tree, evidence and blockers. The roadmap defines acceptance.
+
+| Start here to… | Read |
+| --- | --- |
+| See what the alpha exposes | [Five current tools](#what-it-provides) and [setup](#getting-started) |
+| Understand the intended experience | [Level design assistant](docs/LEVEL_DESIGN.md) with a house, a yard and a larger military site |
+| Explore the proposed agent interface | [Design MCP](docs/DESIGN_MCP.md) for site queries, assets, terrain, native generators, revisions and inspection |
+| Understand the engineering decisions | [Current architecture](docs/ARCHITECTURE.md) and [proposed design workflow](docs/ARCHITECTURE.md#proposed-level-design-architecture) |
+| Reproduce the original problems | [Integration audit](docs/AUDIT_2026-12-24.md) with baseline results and runnable terrain and retry examples |
+| Check the offline build | [Catalog and build identities](docs/CATALOG.md), [performance measurements](docs/PERFORMANCE.md) and [verification commands](#development) |
+| Investigate an earlier operation | [Read the local ledger](docs/MAINTENANCE.md) and [understand retry and recovery](docs/MULTI_AGENT.md#durable-operation-semantics) |
+| Plan implementation and acceptance | [Vegetation V01–V11](docs/DEV_PLAN.md#delivery-order) and [level design M01–M10](docs/DEV_PLAN.md#stage-2-agent-assisted-level-design) |
+| Prepare a Workbench trial | [Installation and live validation](docs/BRIDGE_INSTALLATION_PLAN.md), [bridge evidence](docs/ENFORCE_BRIDGE.md) and [shared state](docs/MULTI_AGENT.md) |
+
 ## What it provides
 
 | MCP tool | Purpose | Effect |
 | --- | --- | --- |
-| `workbench_status` | Check Workbench and World Editor availability. | Reads editor status. |
-| `world_context` | Inspect the configured world, layer, terrain bounds, and selected shape. | Reads editor context; requires the bridge. |
-| `vegetation_catalog` | List approved vegetation prefabs and catalog readiness. | Reads the server-owned catalog. |
+| `workbench_status` | Check module availability and script compilation separately. | Reads editor status. |
+| `world_context` | Inspect the observed project, world, layer lock, terrain bounds, selected shape and planning blockers. | Reads context through the v2 bridge. |
+| `vegetation_catalog` | List approved vegetation prefabs, readiness and whether this build permits creation. | Reads the server-owned catalog. |
 | `vegetation_plan` | Generate reproducible placements from a selected polygon, palette, seed, spacing, slope, and scale constraints. | Stores an immutable local plan; leaves the world unchanged. |
 | `vegetation_apply` | Apply a stored plan or reconcile an uncertain result using an idempotency key. | Creates at most 100 entities when enabled; never saves the world. |
 
@@ -130,7 +149,11 @@ or the examples for [Codex](docs/CLIENT_CONFIG_CODEX.md),
 [other local hosts](docs/CLIENT_CONFIG_LOCAL_HOST.md).
 
 Start with `workbench_status`, then `world_context` and `vegetation_catalog`.
-The shipped catalog reports `production_ready: false`; this is expected.
+The status tool reports whether probes succeeded. Read the separate running
+and compilation fields. A null flag means Workbench did not supply the value.
+The shipped catalog reports `production_ready: false` and
+`create_enabled: false`. A compatible context can still report a
+`plan_blocker` such as an open Shape or a locked layer.
 
 ## Vegetation workflow
 
@@ -138,12 +161,16 @@ Once a verified catalog and a validated bridge revision are available:
 
 1. Open the configured world and manually create or select `MCP_Preview` or
    `MCP_Vegetation` as the target layer.
-2. Select one closed, polygon-compatible shape outlining the placement area.
+2. Select one named, closed, polygon-compatible shape outlining the placement area.
 3. Inspect `world_context` and choose prefabs from `vegetation_catalog`.
 4. Call `vegetation_plan` with a seed, count, spacing, slope, scale range, and
-   weighted palette. Review the resulting placements and rejection statistics.
+   weighted palette. Review actual placements, rejections and the `review`
+   summary. Check the original expiry, `eligibility_code` and `next_action`.
+   A successful preview can belong to an expired or previously applied plan.
 5. Call `vegetation_apply` with the returned `plan_id` and a UUID idempotency
-   key. Keep that same key when checking an uncertain result.
+   key. Keep both identifiers. If a reply is ambiguous, follow the
+   [recovery rules](docs/MULTI_AGENT.md#durable-operation-semantics) before
+   another call.
 6. Inspect the result in Workbench and save manually if desired.
 
 Plans expire after 30 minutes. The intended editor operation is one undoable
@@ -153,10 +180,12 @@ determinism guarantees, and retry behavior are documented in the
 
 ## Safety and current limitations
 
-The server validates the configured world, project path mapping, catalog,
-stored plan, and bridge identity. The bridge also checks that the requested
-world and subscene match the editor before inspecting or creating a batch.
-Selecting a different map cannot silently retarget an existing plan.
+The server validates the configured project mapping and binds the plan to
+that target. The staged v2 bridge independently resolves the open world
+file and checks the editor snapshot during sampling and before creation.
+The two-checkout test uses synthetic directories. Workbench must still
+demonstrate that it reports the correct owning addon when two copies share
+the same world resource. See [live checks](docs/DEV_PLAN.md#v08).
 
 - Connections are restricted to literal `127.0.0.1:5775`.
 - The server never launches Steam, Proton, Workbench, a shell, or a model API.
@@ -179,6 +208,8 @@ For the detailed boundaries, see [safe mode](docs/SECURITY_SAFE_MODE.md),
 
 ```sh
 uv sync --frozen
+uv lock --check --offline
+uv run --frozen python -m tools.build_catalog --check
 uv run ruff format --check .
 uv run ruff check .
 uv run mypy

@@ -44,6 +44,18 @@ Z:\home\user\My Map\file.c
 Additional Steam drive letters are supported; `C:` and `Z:` are not hardcoded
 as the only possibilities.
 
+An alternate drive spelling is accepted at startup only if it resolves to
+the configured project. The server stores its preferred spelling so that
+equivalent aliases share a target digest. Reject trailing dots or spaces,
+reserved device components and invalid Windows characters. World resource
+names are limited to 512 characters.
+
+For the observed world, the v2 bridge must resolve the qualified resource
+to a drive path. Python maps that observation back to an existing regular
+file at the exact resource suffix under the canonical project. The observed
+path cannot traverse a symlink below the drive root. If a target build does
+not expose an unambiguous owning file, keep that project unverified.
+
 ## Development boundary
 
 Tests create synthetic prefixes and `dosdevices` symlinks under pytest temporary

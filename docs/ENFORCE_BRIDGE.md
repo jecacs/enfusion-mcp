@@ -22,6 +22,41 @@ before reconciliation or mutation. A different world is stale; no wildcard or
 substring match authorizes it. Direct NET API callers remain outside Python's
 configuration and ledger boundary.
 
+## Version 2 integration contract
+
+The offline implementation targets `enfusion-mcp-bridge-v2` and a closed
+`enfusion-mcp-bridge-v2-read-only` build. V08 must verify the wire behavior.
+All three source files form a matched unit. The observed world file is
+private bridge evidence. Resolve it from the editor's actual world using
+[Workbench.GetAbsolutePath](https://community.bistudio.com/wikidata/external-data/arma-reforger/EnfusionScriptAPIPublic/interfaceWorkbench.html)
+with existence required. Compare it to the configured project and relative
+resource using the real Proton mappings. If resolution fails or the path
+is ambiguous, return `PROJECT_UNVERIFIED`. Never substitute a request
+value or a base-game settings path for an observation.
+
+- Context additionally reports `worldAbsolutePath`, `activeLayerLocked`
+  and `createEnabled`. Check the real active layer's hierarchy. Every
+  successful response includes the full context and terrain bounds.
+- Terrain requests carry `bridgeBuildId`, `catalogHash`, `worldPath`,
+  `worldAbsolutePath`, `subscene`, `targetLayer`, `targetLayerId`,
+  `selectedName`, `selectedClass` and `shapePointsWorld` alongside `points`.
+  The handler compares them to current observations before sampling.
+  The terrain reply adds `bridgeBuildId`, `catalogHash`, `worldPath`,
+  `worldAbsolutePath` and `subscene` to its protocol, results and diagnostics.
+  Validate the reply before storing any plan.
+- Apply adds `worldAbsolutePath`, `targetLayerId`, `selectedName`,
+  `selectedClass` and `shapePointsWorld` to its existing envelope. Terrain
+  and create both compare the selected closed polyline with the supplied
+  world-space ring, allowing a rotated starting vertex and reversed winding.
+  After verifying the stored canonical polygon, Python passes the observed
+  preflight vertices at wire precision. The create handler compares those
+  coordinates again immediately before the action.
+  Reconciliation checks the original project, world, subscene, target
+  layer ID and path and stable edit mode independently of selection.
+- New pre-action rejections are `PROJECT_UNVERIFIED`, `STALE_PROJECT`,
+  `STALE_LAYER` and `STALE_SHAPE`. Only create depends on a currently
+  selected Shape. Reconciliation can reject game and prefab modes.
+
 ## Source evidence
 
 The source was written against these published signatures and examples,
@@ -57,8 +92,7 @@ response arrays use `ItemString`, never the old `StoreString("", ...)` pattern.
 
 ## Editor-source transforms
 
-The build fingerprint is `enfusion-mcp-bridge-v1-map-agnostic`, with protocol
-`enfusion-mcp-bridge-v1`. Creation uses
+Creation uses
 `CreateEntity(..., vector.Zero)` followed by checked editor-source writes to
 `angleY` and `scale`, in the same `BeginEntityAction`/`EndEntityAction` batch.
 This follows the official sample's explicit yaw property and does not assume
@@ -85,19 +119,29 @@ classification, the handler requires both `IsDoingEditAction()` and
 `UndoOrRedoIsRestoring()` to be false. An active edit/Undo/Redo returns
 `EDITOR_BUSY` without classifying the batch, so an intermediate entity view
 cannot resolve an uncertain operation or release the target-wide mutation
-fence. Layer locks and terrain changes remain create-only checks: they do not
+fence. Layer locks and terrain changes remain create-only checks. They do not
 prevent read-only reconciliation once the editor is stable. Create repeats
 the edit/Undo/Redo guard before its terrain preflight and mutation action.
+
+Each inventory phase performs one traversal of the editor and keeps entries
+only for the watched names. Duplicate names conflict. An incomplete or
+changing inventory cannot establish absence. Post-action verification
+rebuilds the inventory. Rollback checks source identities, all intended and
+observed names and the initial editor count. The [offline benchmark](PERFORMANCE.md)
+measures the cost model separately from actual editor latency.
 
 ## Fail-closed production catalog
 
 No production vegetation prefab has been validated for a target Tools/addon
 build. The Python production catalog and
 the handler allowlist are therefore both empty and share the exact same hash.
-`EnfusionMCP_VegetationApply` rejects every create before `BeginEntityAction` with
-`CATALOG_NOT_READY`; an independent
-`MUTATION_IMPLEMENTATION_VALIDATED=false` gate also control-dominates every
-create mutation. Changing the catalog alone cannot enable writes.
+Python returns `CATALOG_NOT_READY` before editor I/O on the empty catalog.
+In the handler, a correctly identified create envelope reaches the
+`MUTATION_IMPLEMENTATION_VALIDATED=false` gate before prefab checks and
+receives `MUTATION_IMPLEMENTATION_UNVALIDATED`. A verified planning build
+still returns `CREATE_DISABLED` for new creates at the server. The
+[catalog builder](CATALOG.md) generates matching Python and Enforce
+sources and checks the hashes of all three handlers.
 
 This is intentional. Merely finding a resource-looking string in a fixture does
 not prove that Workbench can load it or that it is appropriate vegetation. A

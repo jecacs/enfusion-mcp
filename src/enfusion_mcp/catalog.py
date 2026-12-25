@@ -1,30 +1,46 @@
-"""Versioned exact vegetation prefab allowlist.
-
-The reference repository contains no vegetation prefab whose production
-validity can be established without reading the active project or a permitted
-live Workbench. The initial production catalog is therefore intentionally empty
-and fail-closed. Synthetic catalogs are constructed explicitly in tests.
-"""
+"""Versioned exact vegetation prefab allowlist for the installed build."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 from dataclasses import dataclass
+from typing import Literal
 
-from .models import CatalogEntry, VegetationCatalogOutput
+from pydantic import Field
+
+from ._catalog_metadata import (
+    BRIDGE_BUILD_ID,
+    CATALOG_COMPATIBILITY,
+    CATALOG_ENTRIES,
+    CATALOG_HASH,
+    CATALOG_VERSION,
+    CREATE_ENABLED,
+)
+from .models import CatalogEntry, StrictModel, VegetationCatalogOutput
 from .path_types import ResourceName
 
 CATALOG_SCHEMA_VERSION = 1
-CATALOG_VERSION = "vegetation-v1-unverified"
 
 
-def _canonical_catalog_bytes(version: str, entries: tuple[CatalogEntry, ...]) -> bytes:
-    payload = {
-        "entries": [entry.model_dump(mode="json") for entry in entries],
+class CatalogCompatibility(StrictModel):
+    """The tested Tools and addon build plus its retained evidence reference."""
+
+    tools_build: str = Field(min_length=1, max_length=128)
+    addon_id: str = Field(min_length=1, max_length=128)
+    addon_version: str = Field(min_length=1, max_length=128)
+    evidence_reference: str = Field(min_length=1, max_length=512)
+    evidence_source: Literal["workbench", "fixture"]
+
+
+def _canonical_catalog_bytes(catalog: VegetationCatalog) -> bytes:
+    payload: dict[str, object] = {
+        "entries": [entry.model_dump(mode="json") for entry in catalog.entries],
         "schema_version": CATALOG_SCHEMA_VERSION,
-        "version": version,
+        "version": catalog.version,
     }
+    if catalog.compatibility is not None:
+        payload["compatibility"] = catalog.compatibility.model_dump(mode="json")
     return json.dumps(
         payload,
         ensure_ascii=False,
@@ -41,6 +57,8 @@ class VegetationCatalog:
     version: str
     entries: tuple[CatalogEntry, ...]
     production_ready: bool
+    create_enabled: bool = False
+    compatibility: CatalogCompatibility | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "entries", tuple(self.entries))
@@ -49,10 +67,14 @@ class VegetationCatalog:
             raise ValueError("catalog resource names must be unique")
         if self.production_ready and not self.entries:
             raise ValueError("a production-ready catalog cannot be empty")
+        if type(self.create_enabled) is not bool:
+            raise TypeError("catalog create_enabled must be a bool")
+        if self.create_enabled and not self.production_ready:
+            raise ValueError("creation requires a production-ready catalog")
 
     @property
     def catalog_hash(self) -> str:
-        return hashlib.sha256(_canonical_catalog_bytes(self.version, self.entries)).hexdigest()
+        return hashlib.sha256(_canonical_catalog_bytes(self)).hexdigest()
 
     def contains(self, resource_name: str) -> bool:
         """Return exact membership; no substring, glob, or normalization."""
@@ -69,11 +91,14 @@ class VegetationCatalog:
                 "PRODUCTION_CATALOG_UNVERIFIED: no vegetation prefab can be proven from the "
                 "read-only reference; planning and apply fail closed"
             )
+        elif not self.create_enabled:
+            warnings.append("CREATE_DISABLED: this build supports vegetation planning")
         return VegetationCatalogOutput(
             ok=True,
             version=self.version,
             catalog_hash=self.catalog_hash,
             production_ready=self.production_ready,
+            create_enabled=self.create_enabled,
             entries=list(self.entries),
             warnings=warnings,
         )
@@ -81,13 +106,31 @@ class VegetationCatalog:
 
 PRODUCTION_CATALOG = VegetationCatalog(
     version=CATALOG_VERSION,
-    entries=(),
-    production_ready=False,
+    entries=tuple(
+        CatalogEntry(resource_name=resource, label=label, provenance=provenance)
+        for resource, label, provenance in CATALOG_ENTRIES
+    ),
+    production_ready=bool(CATALOG_ENTRIES),
+    create_enabled=CREATE_ENABLED,
+    compatibility=(
+        None
+        if CATALOG_COMPATIBILITY is None
+        else CatalogCompatibility.model_validate(CATALOG_COMPATIBILITY)
+    ),
 )
+if (PRODUCTION_CATALOG.production_ready and PRODUCTION_CATALOG.compatibility is None) or (
+    PRODUCTION_CATALOG.compatibility is not None
+    and PRODUCTION_CATALOG.compatibility.evidence_source != "workbench"
+):
+    raise ValueError("the runtime catalog requires Workbench verification evidence")
+if PRODUCTION_CATALOG.catalog_hash != CATALOG_HASH:
+    raise ValueError("generated catalog hash does not match the runtime catalog")
 
 __all__ = [
+    "BRIDGE_BUILD_ID",
     "CATALOG_SCHEMA_VERSION",
     "CATALOG_VERSION",
     "PRODUCTION_CATALOG",
+    "CatalogCompatibility",
     "VegetationCatalog",
 ]

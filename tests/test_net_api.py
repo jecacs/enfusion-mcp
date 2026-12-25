@@ -214,6 +214,61 @@ def test_response_rejects_invalid_or_non_finite_json() -> None:
         decode_response(response_frame(payload='{"x":NaN}'))
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [r'"\ud800"', r'{"items":["\udfff"]}', r'{"child":{"\ud800":1}}'],
+    ids=["top-level-string", "nested-value", "nested-key"],
+)
+def test_response_rejects_unpaired_unicode_surrogates(payload: str) -> None:
+    with pytest.raises(NetApiError, match="unpaired Unicode surrogates") as raised:
+        decode_response(response_frame(payload=payload))
+
+    assert raised.value.code is NetApiErrorCode.PROTOCOL_ERROR
+    assert raised.value.phase is NetApiPhase.DECODING
+    assert raised.value.send_started
+    assert len(str(raised.value)) < 128
+
+
+def test_response_accepts_valid_unicode_surrogate_pairs() -> None:
+    assert decode_response(response_frame(payload=r'{"\ud83c\udf3f":["\ud83d\ude00"]}')) == {
+        "🌿": ["😀"]
+    }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"state":"UNKNOWN","state":"COMPLETE"}',
+        r'{"items":[{"x":1,"\u0078":1}]}',
+    ],
+    ids=["top-level", "nested-escaped-key"],
+)
+def test_response_rejects_duplicate_json_keys(payload: str) -> None:
+    with pytest.raises(NetApiError, match="duplicate JSON object key") as raised:
+        decode_response(response_frame(payload=payload))
+
+    assert raised.value.code is NetApiErrorCode.PROTOCOL_ERROR
+    assert raised.value.phase is NetApiPhase.DECODING
+    assert raised.value.send_started is True
+
+
+def test_response_duplicate_key_diagnostic_is_bounded() -> None:
+    encoded_key = json.dumps("long-key" * 1024 + "\n")
+    payload = f"{{{encoded_key}:1,{encoded_key}:2}}"
+
+    with pytest.raises(NetApiError, match="duplicate JSON object key") as raised:
+        decode_response(response_frame(payload=payload))
+
+    assert len(str(raised.value)) < 128
+    assert "long-key" not in str(raised.value)
+
+
+def test_response_allows_same_key_in_separate_objects() -> None:
+    assert decode_response(response_frame(payload='{"items":[{"x":1},{"x":2}]}')) == {
+        "items": [{"x": 1}, {"x": 2}]
+    }
+
+
 async def test_fragmented_tcp_response_and_request_contract() -> None:
     observed: list[tuple[str, str, dict[str, JsonValue]]] = []
 
@@ -282,6 +337,29 @@ async def test_tcp_rejects_full_invalid_utf8_and_trailing_data() -> None:
         with pytest.raises(NetApiError, match="trailing") as trailing:
             await client.call("IsWorkbenchRunning")
         assert trailing.value.phase is NetApiPhase.DECODING
+
+
+async def test_read_only_reconcile_rejects_duplicate_json_keys_without_retry() -> None:
+    requests: list[dict[str, JsonValue]] = []
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        requests.append(parse_request(await read_request(reader))[2])
+        writer.write(response_frame(payload='{"report":{"state":"NONE","state":"COMPLETE"}}'))
+        await writer.drain()
+
+    async with loopback_server(handler) as port:
+        client = NetApiClient("127.0.0.1", port, timeouts=short_timeouts())
+        with pytest.raises(NetApiError, match="duplicate JSON object key") as raised:
+            await client.call_reconcile(
+                "EnfusionMCP_VegetationApply",
+                {"mode": "reconcile"},
+                retry_policy=ReadRetryPolicy(max_attempts=2),
+            )
+
+    assert requests == [{"APIFunc": "EnfusionMCP_VegetationApply", "mode": "reconcile"}]
+    assert raised.value.code is NetApiErrorCode.PROTOCOL_ERROR
+    assert raised.value.phase is NetApiPhase.DECODING
+    assert raised.value.send_started is True
 
 
 async def test_tcp_error_status_reads_and_preserves_second_string() -> None:
@@ -383,6 +461,49 @@ async def test_mutation_timeout_after_send_is_unknown_outcome_and_not_retried() 
     assert raised.value.code is NetApiErrorCode.UNKNOWN_OUTCOME
     assert raised.value.cause.code is NetApiErrorCode.TIMEOUT
     assert raised.value.phase is NetApiPhase.RESPONSE
+
+
+async def test_mutation_duplicate_json_keys_after_send_are_unknown_and_never_retried() -> None:
+    requests: list[dict[str, JsonValue]] = []
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        requests.append(parse_request(await read_request(reader))[2])
+        writer.write(response_frame(payload='{"state":"UNKNOWN","state":"COMPLETE"}'))
+        await writer.drain()
+
+    async with loopback_server(handler) as port:
+        client = NetApiClient("127.0.0.1", port, timeouts=short_timeouts())
+        with pytest.raises(UnknownOutcomeError) as raised:
+            await client.call_mutation("EnfusionMCP_VegetationApply", {"mode": "create"})
+
+    assert requests == [{"APIFunc": "EnfusionMCP_VegetationApply", "mode": "create"}]
+    assert raised.value.code is NetApiErrorCode.UNKNOWN_OUTCOME
+    assert raised.value.phase is NetApiPhase.DECODING
+    assert raised.value.send_started is True
+    assert raised.value.cause.code is NetApiErrorCode.PROTOCOL_ERROR
+    assert raised.value.cause.phase is NetApiPhase.DECODING
+    assert raised.value.cause.send_started is True
+    assert "duplicate JSON object key" in str(raised.value.cause)
+
+
+async def test_mutation_with_surrogate_reply_is_unknown_and_never_retried() -> None:
+    requests: list[dict[str, JsonValue]] = []
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        requests.append(parse_request(await read_request(reader))[2])
+        prefix = "x" * 4096
+        writer.write(response_frame(payload=rf'{{"message":"{prefix}\ud800"}}'))
+        await writer.drain()
+
+    async with loopback_server(handler) as port:
+        client = NetApiClient("127.0.0.1", port, timeouts=short_timeouts())
+        with pytest.raises(UnknownOutcomeError) as raised:
+            await client.call_mutation("EnfusionMCP_VegetationApply", {"mode": "create"})
+
+    assert requests == [{"APIFunc": "EnfusionMCP_VegetationApply", "mode": "create"}]
+    assert raised.value.cause.code is NetApiErrorCode.PROTOCOL_ERROR
+    assert raised.value.phase is NetApiPhase.DECODING
+    assert len(str(raised.value.cause)) < 128
 
 
 async def test_lost_mutation_response_is_unknown_and_never_sends_second_batch() -> None:
@@ -529,6 +650,33 @@ async def test_mutation_send_timeout_is_unknown_outcome(
     assert raised.value.phase is NetApiPhase.SENDING
 
 
+async def test_connect_completion_does_not_swallow_cancellation_before_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = BlockingWriter()
+    connecting = asyncio.Event()
+    connected: asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = (
+        asyncio.get_running_loop().create_future()
+    )
+
+    async def fake_connect(
+        _host: str, _port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        connecting.set()
+        return await connected
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_connect)
+    client = NetApiClient("127.0.0.1", 1)
+    invocation = asyncio.create_task(client.call_mutation("EnfusionMCP_VegetationApply"))
+    await asyncio.wait_for(connecting.wait(), timeout=1)
+    connected.set_result((asyncio.StreamReader(), cast(asyncio.StreamWriter, writer)))
+    invocation.cancel("cancel before send")
+
+    with pytest.raises(asyncio.CancelledError, match="cancel before send"):
+        await invocation
+    assert not writer.write_called
+
+
 async def test_closed_connection_before_send_is_safe_pre_send_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -599,6 +747,69 @@ async def test_hanging_writer_teardown_is_bounded(monkeypatch: pytest.MonkeyPatc
     result = await asyncio.wait_for(client.call("IsWorkbenchRunning"), timeout=1)
     assert result == {}
     assert fake_writer.closed is True
+
+
+async def test_cancellation_during_writer_teardown_is_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waiting_for_close = asyncio.Event()
+
+    class ObservedCloseWriter(HangingCloseWriter):
+        async def wait_closed(self) -> None:
+            waiting_for_close.set()
+            await super().wait_closed()
+
+    writer = ObservedCloseWriter()
+
+    async def fake_connect(
+        _host: str, _port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        reader = asyncio.StreamReader()
+        reader.feed_data(response_frame())
+        reader.feed_eof()
+        return reader, cast(asyncio.StreamWriter, writer)
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_connect)
+    client = NetApiClient("127.0.0.1", 1)
+    invocation = asyncio.create_task(client.call_mutation("EnfusionMCP_VegetationApply"))
+    await asyncio.wait_for(waiting_for_close.wait(), timeout=1)
+    assert writer.closed and writer.write_called
+    invocation.cancel("cancel during close")
+
+    with pytest.raises(asyncio.CancelledError, match="cancel during close"):
+        await invocation
+
+
+async def test_writer_close_failures_preserve_classified_mutation_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailingCloseWriter(BlockingWriter):
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            super().close()
+            raise OSError("close failed")
+
+        async def wait_closed(self) -> None:
+            raise RuntimeError("wait_closed failed")
+
+    writer = FailingCloseWriter()
+
+    async def fake_connect(
+        _host: str, _port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        return reader, cast(asyncio.StreamWriter, writer)
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_connect)
+    client = NetApiClient("127.0.0.1", 1)
+    with pytest.raises(UnknownOutcomeError) as raised:
+        await client.call_mutation("EnfusionMCP_VegetationApply")
+    assert writer.closed and writer.write_called
+    assert raised.value.cause.code is NetApiErrorCode.PROTOCOL_ERROR
+    assert raised.value.phase is NetApiPhase.RESPONSE
 
 
 async def test_reconcile_mode_is_read_only_but_strictly_shaped(

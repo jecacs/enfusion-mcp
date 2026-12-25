@@ -4,7 +4,7 @@
 
 1. `world_context` observes the exact allowed world and current selection.
 2. `vegetation_catalog` returns the exact server-owned allowlist and hash.
-3. `vegetation_plan` validates one polygon-compatible selected closed Shape,
+3. `vegetation_plan` validates one named, polygon-compatible selected closed Shape,
    generates a bounded candidate pool, performs one terrain batch, and stores an
    immutable plan. It does not mutate Workbench.
 4. `vegetation_apply` accepts only the stored lowercase SHA-256 `plan_id` and a
@@ -15,7 +15,7 @@ Apply never saves the world. Layers are not created. The user manually creates
 and selects `MCP_Preview` or `MCP_Vegetation`, manually saves if desired, and
 later performs the live one-Ctrl+Z acceptance test.
 
-## Planner algorithm `enfusion-mcp-pcg32-poisson-v1`
+## Planner algorithm `enfusion-mcp-pcg32-poisson-v2`
 
 The planner uses the reference PCG-XSH-RR 64/32 algorithm with 64-bit state,
 32-bit output, multiplier `6364136223846793005`, fixed stream selector 54, and
@@ -44,8 +44,9 @@ per-point TCP operation.
 
 ## Geometry and terrain
 
-- Wire-canonical coordinates are quantized to integer micrometres using decimal
-  round-half-even.
+- Convert measured coordinates, heights, bounds and normal components to
+  finite binary32 before fixed-point conversion. Quantize coordinates to
+  integer micrometres with half-even rounding in an isolated decimal context.
 - Polygon predicates and X/Z squared spacing use integers.
 - Boundaries count as inside. Exact integer spacing equality passes the primary
   geometry test; a candidate can still be conservatively rejected by the
@@ -61,9 +62,10 @@ per-point TCP operation.
 - Rectangle, triangle, and simple concave polygons are supported. Splines are
   rejected by the bridge's polygon-compatible subtype gate.
 - Candidate points must be inside both polygon and terrain bounds.
-- Terrain response cardinality/order is fixed to the request. Every echoed X/Z
-  is checked against its corresponding candidate; a mismatch rejects that
-  candidate as `invalid_terrain_result` rather than trusting or relocating it.
+- Terrain response cardinality and order match the request. Compare each
+  binary32 echo to the actual query before rounding to micrometres. Equivalent
+  JSON spellings pass. A difference of one binary32 step rejects that
+  sample as `invalid_terrain_result` even in the same micrometre bin.
 - A hit requires finite terrain Y and all three finite normal components.
 - Normal length must be nonzero and within 1% of unit length; the bridge itself
   also normalizes its returned vector.
@@ -76,6 +78,10 @@ per-point TCP operation.
 - Rejection statistics name candidate-attempt, polygon, bounds, duplicate,
   invalid terrain, no terrain, Y bounds, normal, slope, spacing, unused, and
   accepted counts.
+- Exhausting the candidate budget before sampling returns
+  `NO_TERRAIN_CANDIDATES` with the attempt and rejection counters.
+  When terrain sampling leaves no survivors, diagnostics distinguish
+  uniformly missing ground from uniformly excessive slope.
 - If 1..`count-1` placements survive, planning succeeds with warning
   `UNDERFILLED`. Zero valid placements returns `NO_VALID_PLACEMENTS` with the
   same `UNDERFILLED` warning and complete rejection statistics, and stores no
@@ -83,8 +89,10 @@ per-point TCP operation.
 
 Palette weights are decimal-quantized to positive integer units and normalized
 over the complete uint32 ticket space. A single multiply-high ticket chooses an
-exact allowlisted resource. Yaw is lower-inclusive/360-exclusive and scale is
-bounded by the requested range.
+exact allowlisted resource. Yaw stays in [0, 360). Scale uses whole parts
+per million inside the requested interval. Round the lower limit up and
+the upper limit down. A single representable value fixes the scale. An
+empty interval gives `INVALID_SCALE` before contacting the editor.
 
 The staged handler writes yaw and scale through the editor source using checked
 `WorldEditorAPI.SetVariableValue` calls for `angleY` and `scale` inside the single
@@ -99,6 +107,9 @@ The hashed JSON contains only fixed ASCII keys, exact resource strings, and
 integer fixed-point values:
 
 - schema/algorithm and quantization versions;
+- target scope digest and private observed Windows world path under plan
+  schema 2. A change to either produces a different identity. The public
+  review shows the resource name and omits the filesystem path;
 - exact world, bridge build/protocol, subscene, active layer and terrain bounds;
 - selected Shape name/class/hash and world-coordinate polygon;
 - seed, requested count, spacing/slope/scale constraints, and provisional
@@ -127,6 +138,13 @@ hashed input such as seed.
 
 ## Apply and reconciliation
 
+The public `review` summarizes the Shape, accepted placements per prefab,
+effective limits, persisted state, expiry, any binding and its retirement
+status. Read `eligibility_code` and `next_action` even when planning succeeds.
+`create_eligible` describes the instant of review. Apply still checks the
+actual target, binding, editor and expiry. Underfilled plans require review
+of the smaller batch and a planning-only build permits no new create.
+
 Before the first mutation request, SQLite binds `plan_id` one-to-one to the
 canonical idempotency UUID and uses that same UUID as `operation_id`. The
 operation is committed as `SENDING`, then exactly one mutation call is made
@@ -137,9 +155,23 @@ weights, and numeric precision as well as the public input schema. Immediately
 before committing SENDING, the ledger atomically checks TTL and unresolved
 operations for the whole endpoint, including different plans.
 
-Any post-send transport/response uncertainty becomes `UNKNOWN`. A repeated
-call with the same plan/key sends only `mode=reconcile`; it never sends create
-again. A different key conflicts. Reconciliation classifies:
+The response distinguishes `created_count` from `matched_count`. A read
+can confirm N existing objects while creating zero. A successful first
+create can also find an existing exact batch. Read-only rejections preserve
+the editor reason and the stored state, including `EDITOR_BUSY`. A failed
+rollback carries uncertainty on both the original call and later conflicts.
+
+Validate the mode, status, code, counts, ordered names and rollback evidence
+together. Only an enumerated pre-action rejection with no reported effects
+qualifies for explicit retry. The event history distinguishes this from a
+proven unsent transport failure. A contradictory creation reply, including
+`REJECTED` with `UNKNOWN_OUTCOME`, leaves the endpoint blocked.
+
+For an operation durably marked `UNKNOWN`, a repeated call with the same
+plan/key sends only `mode=reconcile`. A different key conflicts. A call
+for an unsent `PLANNED` binding or `PRE_SEND_FAILED` can attempt creation.
+Read the [recovery rules](MULTI_AGENT.md#durable-operation-semantics) before
+retrying a rejected request. The reconciliation classifications are below.
 
 - `COMPLETE`: every deterministic entity matches → confirm `APPLIED` only when
   compatible with durable history;
@@ -154,6 +186,7 @@ Rollback status is recorded as verified only when every created entity deletion
 and absence check plus action end succeeds. Otherwise state is
 `ROLLBACK_FAILED` or `UNKNOWN`; success is never inferred.
 
-The current production catalog is empty/unverified, so real plan/apply is
-intentionally fail-closed at Checkpoint C. Planner and coordinator properties
-are demonstrated with synthetic exact catalogs and fake bridges only.
+The default production catalog is empty. Offline tests demonstrate these
+properties with synthetic exact catalogs and simulated bridges. A change to
+the algorithm, plan schema or build invalidates earlier plans. Resolve any
+outstanding effects with the matching previous runtime before upgrading.

@@ -15,6 +15,10 @@ from pathlib import Path, PurePosixPath
 
 _DRIVE_ENTRY_RE = re.compile(r"(?P<drive>[A-Za-z]):\Z")
 _WINDOWS_ABSOLUTE_RE = re.compile(r"(?P<drive>[A-Za-z]):\\(?P<tail>.*)\Z")
+_WINDOWS_RESERVED_CHAR_RE = re.compile(r'[<>"|?*\x01-\x1f]')
+_WINDOWS_DEVICE_NAME_RE = re.compile(
+    r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.IGNORECASE | re.ASCII
+)
 _RESOURCE_ALIAS_RE = re.compile(r"\$(?P<project>[A-Za-z_][A-Za-z0-9_]*):(?P<path>.+)\Z")
 _RESOURCE_GUID_RE = re.compile(r"\{(?P<guid>[0-9A-Fa-f]{16})\}(?P<path>.+)\Z")
 
@@ -67,8 +71,14 @@ def _validate_windows_absolute(value: object, type_name: str) -> str:
         raise PathValidationError(f"{type_name} contains an empty path component")
     if any(part in {".", ".."} for part in parts):
         raise PathValidationError(f"{type_name} traversal is forbidden")
+    if any(part.endswith((".", " ")) for part in parts):
+        raise PathValidationError(f"{type_name} contains an ambiguous trailing dot or space")
     if any(":" in part for part in parts):
         raise PathValidationError(f"{type_name} contains a reserved colon")
+    if _WINDOWS_RESERVED_CHAR_RE.search(tail):
+        raise PathValidationError(f"{type_name} contains a reserved character")
+    if any(_WINDOWS_DEVICE_NAME_RE.fullmatch(part.partition(".")[0].rstrip(" ")) for part in parts):
+        raise PathValidationError(f"{type_name} contains a reserved device name")
 
     return f"{match.group('drive').upper()}:\\{tail}"
 
@@ -191,6 +201,13 @@ class ResourceName:
                 "ResourceName must start with $project: or a 16-hex GUID in braces"
             )
         _validate_resource_path(match.group("path"))
+
+    @property
+    def relative_path(self) -> str:
+        """Return the relative suffix after the validated alias or GUID."""
+
+        separator = ":" if self.value.startswith("$") else "}"
+        return self.value.partition(separator)[2]
 
     def __str__(self) -> str:
         return self.value
@@ -324,8 +341,18 @@ class ProtonPathMapper:
             return WinePath(value)
         raise PathMappingError(f"host path has no Wine drive mapping: {canonical}")
 
-    def wine_to_host(self, wine_path: WinePath) -> HostPath:
-        """Resolve a Wine drive path and enforce mapping/project containment."""
+    def wine_to_host(
+        self,
+        wine_path: WinePath,
+        *,
+        strict: bool = False,
+        require_canonical: bool = False,
+    ) -> HostPath:
+        """Resolve a Wine drive path and enforce mapping/project containment.
+
+        ``strict`` requires the path to exist. ``require_canonical`` rejects
+        aliases below the resolved drive root.
+        """
 
         if type(wine_path) is not WinePath:
             raise TypeError("wine_to_host requires WinePath")
@@ -338,15 +365,18 @@ class ProtonPathMapper:
             raise PathMappingError(f"unknown Wine drive: {wine_path.drive}:")
 
         mapping_root = mapping.root.path
+        candidate_path = mapping_root.joinpath(*wine_path.parts)
         try:
-            canonical = mapping_root.joinpath(*wine_path.parts).resolve(strict=False)
-        except (OSError, RuntimeError) as error:
+            canonical = candidate_path.resolve(strict=strict)
+        except (OSError, RuntimeError, UnicodeError) as error:
             raise PathMappingError(f"Wine path cannot be resolved: {error}") from error
         if not _is_relative_to(canonical, mapping_root):
             raise PathContainmentError(
                 f"Wine path escapes mapped drive root {mapping_root}: {canonical}"
             )
         self._enforce_project_containment(canonical)
+        if require_canonical and candidate_path != canonical:
+            raise PathMappingError("Wine path is not canonical within its mapped drive")
         return HostPath(os.fspath(canonical))
 
 

@@ -71,6 +71,12 @@ def test_host_path_rejects_wrong_domain_and_unsafe_syntax(value: str) -> None:
         "C:/mixed/separators",
         r"C:relative",
         r"C:\project\\empty",
+        r"C:\project.\world.ent",
+        "C:\\project \\world.ent",
+        "C:\\project\\world.ent ",
+        r"C:\project\world.ent.",
+        r"C:\project\NUL.ent",
+        r"C:\project\world*.ent",
     ],
 )
 def test_windows_shaped_types_reject_unc_device_traversal_and_nul(
@@ -101,6 +107,11 @@ def test_windows_shaped_types_preserve_spaces_unicode_and_normalize_drive() -> N
 )
 def test_resource_name_accepts_engine_resource_syntax(value: str) -> None:
     assert ResourceName(value).value == value
+
+
+@pytest.mark.parametrize("prefix", ["$myaddon:", "{0123456789ABCDEF}"])
+def test_resource_name_exposes_the_relative_suffix(prefix: str) -> None:
+    assert ResourceName(prefix + "Worlds/Моя карта.ent").relative_path == "Worlds/Моя карта.ent"
 
 
 @pytest.mark.parametrize(
@@ -170,6 +181,31 @@ def test_reverse_mapping_rejects_unknown_drive(tmp_path: Path) -> None:
 
     with pytest.raises(PathMappingError, match="unknown Wine drive"):
         mapper.wine_to_host(WinePath(r"X:\project\file.c"))
+
+
+def test_strict_wine_mapping_requires_an_existing_path(tmp_path: Path) -> None:
+    drive_c = tmp_path / "drive_c"
+    prefix = _make_prefix(tmp_path, {"C": drive_c})
+    mapper = ProtonPathMapper(HostPath(os.fspath(prefix)))
+    missing = WinePath(r"C:\missing.ent")
+
+    assert mapper.wine_to_host(missing) == HostPath(os.fspath(drive_c / "missing.ent"))
+    with pytest.raises(PathMappingError, match="Wine path cannot be resolved"):
+        mapper.wine_to_host(missing, strict=True)
+
+
+def test_canonical_wine_mapping_rejects_symlink_components(tmp_path: Path) -> None:
+    drive_c = tmp_path / "drive_c"
+    prefix = _make_prefix(tmp_path, {"C": drive_c})
+    actual = drive_c / "actual.ent"
+    actual.touch()
+    (drive_c / "alias.ent").symlink_to(actual)
+    mapper = ProtonPathMapper(HostPath(os.fspath(prefix)))
+
+    alias = WinePath(r"C:\alias.ent")
+    assert mapper.wine_to_host(alias, strict=True) == HostPath(os.fspath(actual))
+    with pytest.raises(PathMappingError, match="not canonical"):
+        mapper.wine_to_host(alias, strict=True, require_canonical=True)
 
 
 def test_host_and_reverse_mapping_reject_project_root_escape(tmp_path: Path) -> None:

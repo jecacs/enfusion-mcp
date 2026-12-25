@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import multiprocessing
 import os
-from collections.abc import Mapping
+import threading
+from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from multiprocessing.connection import Connection
 from pathlib import Path
+from typing import ClassVar, cast
 
 import pytest
 
+from enfusion_mcp import coordinator as coordinator_module
 from enfusion_mcp.bridge_models import (
     BRIDGE_BUILD_ID,
     BRIDGE_PROTOCOL_VERSION,
@@ -23,8 +28,14 @@ from enfusion_mcp.coordinator import (
     CoordinatorErrorCode,
     ReconciliationClassification,
 )
-from enfusion_mcp.ledger import Ledger, OperationRecord, OperationState
-from enfusion_mcp.locking import TargetLockManager, TargetScope
+from enfusion_mcp.ledger import (
+    InvalidOperationTransitionError,
+    Ledger,
+    OperationRecord,
+    OperationState,
+    RetirementEvidence,
+)
+from enfusion_mcp.locking import LockMode, LockTimeoutError, TargetLockManager, TargetScope
 from enfusion_mcp.models import Vec3
 from enfusion_mcp.net_api import (
     JsonValue,
@@ -32,14 +43,24 @@ from enfusion_mcp.net_api import (
     NetApiError,
     NetApiErrorCode,
     NetApiPhase,
+    decode_int32_le,
+    decode_pascal_string,
+    encode_pascal_string,
 )
-from enfusion_mcp.planner import ALGORITHM_VERSION, validate_polygon
+from enfusion_mcp.planner import (
+    ALGORITHM_VERSION,
+    PLAN_SCHEMA_VERSION,
+    ValidatedPolygon,
+    validate_polygon,
+)
 
 _KEY_ONE = "11111111-1111-4111-8111-111111111111"
 _KEY_TWO = "22222222-2222-4222-8222-222222222222"
 _CREATED = datetime(2020, 1, 1, tzinfo=UTC)
 _EXPIRES = datetime(2100, 1, 1, tzinfo=UTC)
 _CATALOG_HASH = "c" * 64
+_PROJECT_ENGINE_PATH = r"C:\users\steamuser\Documents\My Games\ExampleMap"
+_WORLD_ABSOLUTE_PATH = _PROJECT_ENGINE_PATH + r"\world.ent"
 _ALLOWED_PREFABS = frozenset(
     f"{{A{index:015X}}}Prefabs/Vegetation/Bush_{index}.et" for index in range(100)
 )
@@ -51,10 +72,11 @@ _SHAPE_POINTS = (
     Vec3(x=30.0, y=4.0, z=30.0),
     Vec3(x=0.0, y=4.0, z=30.0),
 )
-_SHAPE_HASH = validate_polygon(_SHAPE_POINTS).shape_hash
+_POLYGON = validate_polygon(_SHAPE_POINTS)
+_CANONICAL_RING = [{"x": point.x, "y": point.y, "z": point.z} for point in _POLYGON.points_world]
 
 
-def _plan_payload(*, seed: int = 0, count: int = 2) -> dict[str, object]:
+def _plan_payload(root: Path, *, seed: int = 0, count: int = 2) -> dict[str, object]:
     placements: list[dict[str, object]] = [
         {
             "index": index,
@@ -71,10 +93,12 @@ def _plan_payload(*, seed: int = 0, count: int = 2) -> dict[str, object]:
     ]
     return {
         "algorithmVersion": ALGORITHM_VERSION,
-        "schemaVersion": 1,
+        "schemaVersion": PLAN_SCHEMA_VERSION,
         "catalog": {"hash": _CATALOG_HASH, "version": "synthetic-v1"},
         "context": {
             "worldPath": "$myaddon:world.ent",
+            "worldAbsolutePath": _WORLD_ABSOLUTE_PATH,
+            "targetScopeDigest": _target_scope(root).digest,
             "currentSubscene": 7,
             "currentLayerId": 42,
             "activeLayerPath": "MCP_Preview",
@@ -85,14 +109,14 @@ def _plan_payload(*, seed: int = 0, count: int = 2) -> dict[str, object]:
         "shape": {
             "name": _SHAPE_NAME,
             "class": _SHAPE_CLASS,
-            "hash": _SHAPE_HASH,
+            "hash": _POLYGON.shape_hash,
             "pointsWorldUm": [
                 {
                     "x": round(point.x * 1_000_000),
                     "y": round(point.y * 1_000_000),
                     "z": round(point.z * 1_000_000),
                 }
-                for point in _SHAPE_POINTS
+                for point in _POLYGON.points_world
             ],
         },
         "targetLayer": "MCP_Preview",
@@ -115,25 +139,34 @@ def _plan_payload(*, seed: int = 0, count: int = 2) -> dict[str, object]:
     }
 
 
-def _components(
+def _target_scope(
     root: Path,
+    *,
+    port: int = 5775,
+    project_dir: str = "active-project",
+) -> TargetScope:
+    return TargetScope.derive(
+        workbench_host="127.0.0.1",
+        workbench_port=port,
+        project_host_path=root / project_dir,
+        project_engine_path=_PROJECT_ENGINE_PATH,
+        world="$myaddon:world.ent",
+    )
+
+
+def _components(
+    root: Path, *, port: int = 5775, project_dir: str = "active-project"
 ) -> tuple[Ledger, TargetLockManager, TargetScope]:
     state_dir = root / "state"
     ledger = Ledger(state_dir, allowed_root=root)
     locks = TargetLockManager(state_dir, allowed_root=root)
-    scope = TargetScope.derive(
-        workbench_host="127.0.0.1",
-        workbench_port=5775,
-        project_host_path=root / "active-project",
-        project_engine_path=r"C:\users\steamuser\Documents\My Games\ExampleMap",
-        world="$myaddon:world.ent",
-    )
+    scope = _target_scope(root, port=port, project_dir=project_dir)
     return ledger, locks, scope
 
 
 def _store_plan(ledger: Ledger, *, seed: int = 0, count: int = 2) -> str:
     return ledger.save_plan(
-        _plan_payload(seed=seed, count=count),
+        _plan_payload(ledger.state_dir.parent, seed=seed, count=count),
         created_at=_CREATED,
         expires_at=_EXPIRES,
     ).plan_id
@@ -173,11 +206,21 @@ def _context_response() -> dict[str, JsonValue]:
         "bridgeBuildId": BRIDGE_BUILD_ID,
         "catalogHash": _CATALOG_HASH,
         "worldPath": "$myaddon:world.ent",
+        "worldAbsolutePath": _WORLD_ABSOLUTE_PATH,
         "mode": "edit",
         "currentSubscene": 7,
         "currentLayerId": 42,
         "activeLayerPath": "MCP_Preview",
-        "terrainBounds": None,
+        "activeLayerLocked": False,
+        "createEnabled": True,
+        "terrainBounds": {
+            "minX": -20.0,
+            "minY": -20.0,
+            "minZ": -20.0,
+            "maxX": 100.0,
+            "maxY": 100.0,
+            "maxZ": 100.0,
+        },
         "selectionCount": 1,
         "selectedName": _SHAPE_NAME,
         "selectedClass": _SHAPE_CLASS,
@@ -188,6 +231,17 @@ def _context_response() -> dict[str, JsonValue]:
 
 
 class ScriptedBridge:
+    _ERROR_CODES: ClassVar[dict[str, str]] = {
+        "COMPLETE": "",
+        "NONE": "",
+        "PARTIAL": "PARTIAL_OPERATION",
+        "CHANGED": "ENTITY_CONFLICT",
+        "ROLLBACK_VERIFIED": "CREATE_FAILED",
+        "ROLLBACK_FAILED": "ROLLBACK_FAILED",
+        "UNKNOWN": "UNKNOWN_OUTCOME",
+        "REJECTED": "LAYER_NOT_FOUND",
+    }
+
     def __init__(self) -> None:
         self.read_calls: list[tuple[str, Mapping[str, JsonValue] | None]] = []
         self.mutation_calls: list[dict[str, JsonValue]] = []
@@ -202,8 +256,9 @@ class ScriptedBridge:
         self.response_catalog_hash: str | None = None
         self.mutation_created_count: int | None = None
         self.mutation_response_override: JsonValue | None = None
+        self.mutation_fields: dict[str, JsonValue] = {}
         self.reconciliation = ReconciliationClassification.COMPLETE
-        self.reconcile_matched_count: int | None = None
+        self.reconcile_fields: dict[str, JsonValue] = {}
         self.delay_seconds = 0.0
         self.active_mutations = 0
         self.maximum_active_mutations = 0
@@ -244,25 +299,16 @@ class ScriptedBridge:
             if self.mutation_response_override is not None:
                 return self.mutation_response_override
             expected = _required_integer(copied, "count")
-            created = (
-                expected if self.mutation_created_count is None else self.mutation_created_count
-            )
-            status = "ok" if self.mutation_state == "COMPLETE" else "error"
-            matching = (
-                expected
-                if self.mutation_state == "COMPLETE"
-                else created
-                if self.mutation_state == "PARTIAL"
-                else 0
-            )
+            created = self.mutation_created_count
+            if created is None:
+                created = expected if self.mutation_state == "COMPLETE" else 0
+            matching = {"COMPLETE": expected, "PARTIAL": expected - 1}.get(self.mutation_state, 0)
             names_value = copied["entityNames"]
             if not isinstance(names_value, list):
                 raise TypeError("entityNames is not an array")
             return {
-                "status": status,
-                "errorCode": (
-                    "" if status == "ok" else self.mutation_error_code or self.mutation_state
-                ),
+                "status": "ok" if self.mutation_state == "COMPLETE" else "error",
+                "errorCode": self.mutation_error_code or self._ERROR_CODES[self.mutation_state],
                 "message": f"scripted {self.mutation_state}",
                 "bridgeProtocolVersion": BRIDGE_PROTOCOL_VERSION,
                 "bridgeBuildId": self.response_bridge_build_id or copied["bridgeBuildId"],
@@ -276,6 +322,7 @@ class ScriptedBridge:
                 "createdCount": created,
                 "rollbackVerified": self.mutation_state == "ROLLBACK_VERIFIED",
                 "entityNames": names_value[:created],
+                **self.mutation_fields,
             }
         finally:
             self.active_mutations -= 1
@@ -291,22 +338,19 @@ class ScriptedBridge:
         if self.reconcile_error is not None:
             raise self.reconcile_error
         expected = _required_integer(copied, "count")
-        if self.reconcile_matched_count is None:
-            matched = {
-                ReconciliationClassification.COMPLETE: expected,
-                ReconciliationClassification.PARTIAL: max(1, expected - 1),
-                ReconciliationClassification.CHANGED: expected,
-                ReconciliationClassification.NONE: 0,
-            }[self.reconciliation]
-        else:
-            matched = self.reconcile_matched_count
+        matched = {
+            ReconciliationClassification.COMPLETE: expected,
+            ReconciliationClassification.PARTIAL: expected - 1,
+            ReconciliationClassification.CHANGED: expected - 1,
+            ReconciliationClassification.NONE: 0,
+        }[self.reconciliation]
         ok = self.reconciliation in {
             ReconciliationClassification.COMPLETE,
             ReconciliationClassification.NONE,
         }
         return {
             "status": "ok" if ok else "error",
-            "errorCode": "" if ok else self.reconciliation.value,
+            "errorCode": self._ERROR_CODES[self.reconciliation.value],
             "message": f"scripted {self.reconciliation.value}",
             "bridgeProtocolVersion": BRIDGE_PROTOCOL_VERSION,
             "bridgeBuildId": self.response_bridge_build_id or copied["bridgeBuildId"],
@@ -320,14 +364,23 @@ class ScriptedBridge:
             "createdCount": 0,
             "rollbackVerified": False,
             "entityNames": [],
+            **self.reconcile_fields,
         }
+
+
+def _validate_world_path(value: str) -> None:
+    if value.replace("/", "\\") != _WORLD_ABSOLUTE_PATH:
+        raise ValueError(f"{value} is outside the synthetic project")
 
 
 def _coordinator(
     root: Path,
     bridge: BridgeClient,
+    *,
+    port: int = 5775,
+    project_dir: str = "active-project",
 ) -> tuple[ApplyCoordinator, Ledger]:
-    ledger, locks, scope = _components(root)
+    ledger, locks, scope = _components(root, port=port, project_dir=project_dir)
     return (
         ApplyCoordinator(
             ledger=ledger,
@@ -337,6 +390,7 @@ def _coordinator(
             expected_catalog_hash=_CATALOG_HASH,
             expected_prefabs=_ALLOWED_PREFABS,
             expected_world_path="$myaddon:world.ent",
+            validate_observed_world_path=_validate_world_path,
         ),
         ledger,
     )
@@ -491,6 +545,7 @@ async def test_first_apply_uses_exact_trusted_flat_envelope_and_persists_applied
     assert result.ok
     assert result.state is OperationState.APPLIED
     assert result.created_count == 2
+    assert result.matched_count == 2
     assert not result.reconciled
     assert bridge.read_calls == [("EnfusionMCP_GetContext", None)]
     assert len(bridge.mutation_calls) == 1
@@ -503,8 +558,13 @@ async def test_first_apply_uses_exact_trusted_flat_envelope_and_persists_applied
         "bridgeBuildId",
         "catalogHash",
         "worldPath",
+        "worldAbsolutePath",
         "subscene",
         "targetLayer",
+        "targetLayerId",
+        "selectedName",
+        "selectedClass",
+        "shapePointsWorld",
         "count",
         "minSpacingM",
         "maxSlopeDeg",
@@ -526,8 +586,13 @@ async def test_first_apply_uses_exact_trusted_flat_envelope_and_persists_applied
     assert envelope["bridgeBuildId"] == BRIDGE_BUILD_ID
     assert envelope["catalogHash"] == _CATALOG_HASH
     assert envelope["worldPath"] == "$myaddon:world.ent"
+    assert envelope["worldAbsolutePath"] == _WORLD_ABSOLUTE_PATH
     assert envelope["subscene"] == 7
     assert envelope["targetLayer"] == "MCP_Preview"
+    assert envelope["targetLayerId"] == 42
+    assert envelope["selectedName"] == _SHAPE_NAME
+    assert envelope["selectedClass"] == _SHAPE_CLASS
+    assert envelope["shapePointsWorld"] == _context_response()["shapePointsWorld"]
     assert envelope["count"] == 2
     assert envelope["minSpacingM"] == 2.5
     assert envelope["maxSlopeDeg"] == 28.0
@@ -566,7 +631,11 @@ async def test_lost_mutation_response_becomes_unknown_then_same_key_reconciles_o
     assert recovered.classification is ReconciliationClassification.COMPLETE
     assert len(bridge.mutation_calls) == 1
     assert len(bridge.reconcile_calls) == 1
-    assert bridge.reconcile_calls[0]["mode"] == "reconcile"
+    assert bridge.reconcile_calls[0] == {
+        **bridge.mutation_calls[0],
+        "mode": "reconcile",
+        "shapePointsWorld": _CANONICAL_RING,
+    }
     assert ledger.get_operation(_KEY_ONE).state is OperationState.APPLIED
 
 
@@ -596,7 +665,7 @@ async def test_missing_and_expired_plans_fail_before_any_bridge_call(tmp_path: P
     assert missing.value.code is CoordinatorErrorCode.PLAN_NOT_FOUND
 
     expired = ledger.save_plan(
-        _plan_payload(),
+        _plan_payload(tmp_path),
         created_at=datetime(2020, 1, 1, tzinfo=UTC),
         expires_at=datetime(2020, 1, 2, tzinfo=UTC),
     )
@@ -621,8 +690,12 @@ async def test_missing_and_expired_plans_fail_before_any_bridge_call(tmp_path: P
         ("currentSubscene", 8),
         ("currentLayerId", 43),
         ("activeLayerPath", "MCP_Vegetation"),
+        ("activeLayerLocked", True),
+        ("createEnabled", False),
         ("catalogHash", "d" * 64),
         ("worldPath", "$other:world.ent"),
+        ("worldAbsolutePath", r"C:\another-project\world.ent"),
+        ("worldAbsolutePath", _WORLD_ABSOLUTE_PATH.replace("\\", "/")),
         ("bridgeProtocolVersion", "old-protocol"),
         ("bridgeBuildId", "old-build"),
     ],
@@ -641,6 +714,8 @@ async def test_stale_new_apply_context_never_binds_or_mutates(
         await coordinator.apply(plan_id, _KEY_ONE)
 
     assert captured.value.code is CoordinatorErrorCode.STALE_CONTEXT
+    if field == "worldAbsolutePath":
+        assert isinstance(value, str) and value not in str(captured.value)
     assert ledger.get_operation_for_plan(plan_id) is None
     assert bridge.read_calls == [("EnfusionMCP_GetContext", None)]
     assert bridge.mutation_calls == []
@@ -670,6 +745,35 @@ async def test_changed_shape_world_points_fail_hash_preflight_before_binding(
     assert ledger.get_operation_for_plan(plan_id) is None
     assert len(bridge.read_calls) == 1
     assert bridge.mutation_calls == []
+
+
+async def test_create_sends_fresh_binary32_ring_after_canonical_preflight(tmp_path: Path) -> None:
+    bridge = ScriptedBridge()
+    context = _context_response()
+    # This nonzero binary32 value and the stored zero share one micrometre bin.
+    points = (Vec3(x=2.0**-23, y=4.0, z=0.0), *_SHAPE_POINTS[1:])
+    reversed_ring = tuple(reversed(points))
+    rotated = (*reversed_ring[1:], reversed_ring[0])
+    assert validate_polygon(rotated).shape_hash == _POLYGON.shape_hash
+    expected_ring: list[JsonValue] = [
+        {"x": point.x, "y": point.y, "z": point.z} for point in rotated
+    ]
+    context["shapePointsWorld"] = expected_ring
+    bridge.context_response_override = context
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+    plan_id = _store_plan(ledger)
+
+    assert (await coordinator.apply(plan_id, _KEY_ONE)).ok
+
+    envelope = bridge.mutation_calls[0]
+    assert envelope["shapePointsWorld"] == expected_ring
+    assert envelope["x"] == [10.0, 13.0]
+    assert envelope["y"] == [4.25, 4.25]
+    assert envelope["z"] == [20.0, 20.0]
+    assert envelope["yaw"] == [45.0, 46.0]
+    assert envelope["scale"] == [0.9, 1.0]
+    assert (await coordinator.reconcile(plan_id, _KEY_ONE)).ok
+    assert bridge.reconcile_calls[0]["shapePointsWorld"] == _CANONICAL_RING
 
 
 @pytest.mark.parametrize("failure_kind", ["malformed", "handler_error", "transport"])
@@ -713,7 +817,12 @@ async def test_existing_same_key_reconcile_ignores_current_selection_preflight(
     assert unknown.state is OperationState.UNKNOWN
     assert len(bridge.read_calls) == 1
     stale_context = _context_response()
-    stale_context["selectionCount"] = 0
+    stale_context.update(
+        selectionCount=0,
+        activeLayerPath="DifferentLayer",
+        activeLayerLocked=True,
+        createEnabled=False,
+    )
     bridge.context_response_override = stale_context
     bridge.mutation_error = None
 
@@ -727,23 +836,26 @@ async def test_existing_same_key_reconcile_ignores_current_selection_preflight(
 
 
 @pytest.mark.parametrize(
-    ("classification", "expected_state", "expected_code"),
+    ("classification", "expected_state", "expected_code", "matched_count"),
     [
-        (ReconciliationClassification.COMPLETE, OperationState.APPLIED, None),
+        (ReconciliationClassification.COMPLETE, OperationState.APPLIED, None, 3),
         (
             ReconciliationClassification.PARTIAL,
             OperationState.PARTIAL,
             CoordinatorErrorCode.PARTIAL_OPERATION,
+            2,
         ),
         (
             ReconciliationClassification.CHANGED,
             OperationState.ENTITY_CONFLICT,
             CoordinatorErrorCode.ENTITY_CONFLICT,
+            2,
         ),
         (
             ReconciliationClassification.NONE,
             OperationState.UNKNOWN,
             CoordinatorErrorCode.UNKNOWN_OUTCOME,
+            0,
         ),
     ],
 )
@@ -752,6 +864,7 @@ async def test_unknown_operation_reconciliation_classifies_without_second_create
     classification: ReconciliationClassification,
     expected_state: OperationState,
     expected_code: CoordinatorErrorCode | None,
+    matched_count: int,
 ) -> None:
     bridge = ScriptedBridge()
     bridge.mutation_error = RuntimeError("fault injection after possible send")
@@ -766,6 +879,8 @@ async def test_unknown_operation_reconciliation_classifies_without_second_create
     assert result.state is expected_state
     assert result.error_code is expected_code
     assert result.reconciled
+    assert result.created_count == 0
+    assert result.matched_count == matched_count
     assert len(bridge.mutation_calls) == 1
     assert len(bridge.reconcile_calls) == 1
 
@@ -783,42 +898,43 @@ async def test_reconciliation_none_changes_previously_applied_to_undone(tmp_path
     assert undone.state is OperationState.UNDONE
     assert undone.error_code is CoordinatorErrorCode.UNDONE
     assert undone.reconciled
+    assert undone.created_count == undone.matched_count == 0
     assert len(bridge.mutation_calls) == 1
     assert ledger.get_operation(_KEY_ONE).state is OperationState.UNDONE
 
 
 @pytest.mark.parametrize(
-    ("bridge_state", "expected_state", "expected_code", "created_count"),
+    ("bridge_state", "expected_state", "expected_code", "counts"),
     [
         (
             "ROLLBACK_VERIFIED",
             OperationState.ROLLBACK_VERIFIED,
             CoordinatorErrorCode.MUTATION_ROLLED_BACK,
-            1,
+            (1, 0),
         ),
         (
             "ROLLBACK_FAILED",
             OperationState.ROLLBACK_FAILED,
             CoordinatorErrorCode.ROLLBACK_FAILED,
-            1,
+            (1, 0),
         ),
         (
             "PARTIAL",
             OperationState.PARTIAL,
             CoordinatorErrorCode.PARTIAL_OPERATION,
-            1,
+            (0, 1),
         ),
         (
             "CHANGED",
             OperationState.ENTITY_CONFLICT,
             CoordinatorErrorCode.ENTITY_CONFLICT,
-            0,
+            (0, 0),
         ),
         (
             "UNKNOWN",
             OperationState.UNKNOWN,
             CoordinatorErrorCode.UNKNOWN_OUTCOME,
-            0,
+            (0, 0),
         ),
     ],
 )
@@ -827,8 +943,9 @@ async def test_mutation_report_persists_rollback_and_fault_states(
     bridge_state: str,
     expected_state: OperationState,
     expected_code: CoordinatorErrorCode,
-    created_count: int,
+    counts: tuple[int, int],
 ) -> None:
+    created_count, matched_count = counts
     bridge = ScriptedBridge()
     bridge.mutation_state = bridge_state
     bridge.mutation_created_count = created_count
@@ -839,8 +956,8 @@ async def test_mutation_report_persists_rollback_and_fault_states(
 
     assert result.state is expected_state
     assert result.error_code is expected_code
-    expected_surviving_count = 0 if bridge_state == "ROLLBACK_VERIFIED" else created_count
-    assert result.created_count == expected_surviving_count
+    assert result.created_count == (0 if bridge_state == "ROLLBACK_VERIFIED" else created_count)
+    assert result.matched_count == matched_count
     assert ledger.get_plan(plan_id).state is expected_state
 
 
@@ -851,6 +968,7 @@ async def test_proven_handler_rejection_preserves_exact_code_and_same_key_can_re
     bridge.mutation_state = "REJECTED"
     bridge.mutation_error_code = "LAYER_NOT_FOUND"
     bridge.mutation_created_count = 0
+    bridge.mutation_fields["message"] = f"synthetic missing layer in {_WORLD_ABSOLUTE_PATH}"
     coordinator, ledger = _coordinator(tmp_path, bridge)
     plan_id = _store_plan(ledger)
 
@@ -858,12 +976,20 @@ async def test_proven_handler_rejection_preserves_exact_code_and_same_key_can_re
 
     assert rejected.state is OperationState.PRE_SEND_FAILED
     assert rejected.error_code == "LAYER_NOT_FOUND"
+    assert rejected.message and _WORLD_ABSOLUTE_PATH not in rejected.message
     assert ledger.get_operation(_KEY_ONE).state is OperationState.PRE_SEND_FAILED
+    assert ledger.operation_events(_KEY_ONE)[-1] == (
+        "SENDING",
+        "PRE_SEND_FAILED",
+        f"Workbench rejected before editor action: LAYER_NOT_FOUND: "
+        f"synthetic missing layer in {_WORLD_ABSOLUTE_PATH}",
+    )
     assert len(bridge.mutation_calls) == 1
 
     bridge.mutation_state = "COMPLETE"
     bridge.mutation_error_code = None
     bridge.mutation_created_count = None
+    bridge.mutation_fields.clear()
     applied = await coordinator.apply(plan_id, _KEY_ONE)
 
     assert applied.ok
@@ -885,6 +1011,176 @@ async def test_rejected_response_claiming_entity_effects_is_unknown(tmp_path: Pa
     assert result.state is OperationState.UNKNOWN
     assert result.error_code is CoordinatorErrorCode.UNKNOWN_OUTCOME
     assert ledger.get_operation(_KEY_ONE).state is OperationState.UNKNOWN
+
+
+async def test_create_complete_with_an_existing_batch_reports_only_matches(tmp_path: Path) -> None:
+    bridge = ScriptedBridge()
+    bridge.mutation_created_count = 0
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+
+    result = await coordinator.apply(_store_plan(ledger), _KEY_ONE)
+
+    assert result.ok
+    assert result.created_count == 0
+    assert result.matched_count == 2
+    assert not result.reconciled
+
+
+async def test_failed_post_commit_verification_preserves_observed_matches(tmp_path: Path) -> None:
+    bridge = ScriptedBridge()
+    bridge.mutation_state = "UNKNOWN"
+    bridge.mutation_error_code = "POST_COMMIT_VERIFICATION_FAILED"
+    bridge.mutation_created_count = 2
+    bridge.mutation_fields["matchingCount"] = 1
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+
+    result = await coordinator.apply(_store_plan(ledger), _KEY_ONE)
+
+    assert result.state is OperationState.UNKNOWN
+    assert result.created_count == 2
+    assert result.matched_count == 1
+    assert result.message and result.message.startswith("POST_COMMIT_VERIFICATION_FAILED:")
+
+
+@pytest.mark.parametrize(
+    ("state", "created", "fields"),
+    [
+        ("COMPLETE", 0, {"entityNames": ["unexpected"]}),
+        ("COMPLETE", 1, {}),
+        ("COMPLETE", 2, {"matchingCount": 1}),
+        ("COMPLETE", 2, {"rollbackVerified": True}),
+        ("COMPLETE", 2, {"status": "error", "errorCode": "LAYER_NOT_FOUND"}),
+        ("COMPLETE", 2, {"mode": "reconcile"}),
+        ("COMPLETE", 2, {"operationId": _KEY_TWO}),
+        ("COMPLETE", 2, {"planId": "f" * 64}),
+        ("COMPLETE", 2, {"bridgeProtocolVersion": "old-protocol"}),
+        ("COMPLETE", 2, {"expectedCount": 3}),
+        ("REJECTED", 0, {"errorCode": "UNKNOWN_OUTCOME"}),
+        ("REJECTED", 0, {"errorCode": "INVALID_OPERATION_ID"}),
+        ("REJECTED", 0, {"errorCode": "UNRECOGNIZED_REJECTION"}),
+        ("REJECTED", 0, {"matchingCount": 1}),
+        ("PARTIAL", 1, {}),
+        ("PARTIAL", 0, {"errorCode": "ENTITY_CONFLICT"}),
+        ("CHANGED", 0, {"matchingCount": 2}),
+        ("ROLLBACK_VERIFIED", 1, {"errorCode": "ROLLBACK_FAILED"}),
+        ("ROLLBACK_VERIFIED", 1, {"rollbackVerified": False}),
+        ("ROLLBACK_FAILED", 0, {}),
+        ("ROLLBACK_FAILED", 1, {"matchingCount": 1}),
+        ("UNKNOWN", 0, {"errorCode": "LAYER_NOT_FOUND"}),
+        ("UNKNOWN", 0, {"matchingCount": 1}),
+        ("UNKNOWN", 1, {"errorCode": "POST_COMMIT_VERIFICATION_FAILED"}),
+        ("UNKNOWN", 2, {"errorCode": "POST_COMMIT_VERIFICATION_FAILED", "matchingCount": 2}),
+    ],
+)
+async def test_inconsistent_mutation_reply_fences_the_target(
+    tmp_path: Path, state: str, created: int, fields: dict[str, JsonValue]
+) -> None:
+    bridge = ScriptedBridge()
+    bridge.mutation_state = state
+    bridge.mutation_created_count = created
+    bridge.mutation_fields = fields
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+    plan_id = _store_plan(ledger)
+
+    result = await coordinator.apply(plan_id, _KEY_ONE)
+
+    assert result.state is OperationState.UNKNOWN
+    assert result.error_code is CoordinatorErrorCode.UNKNOWN_OUTCOME
+    assert result.created_count == result.matched_count == 0
+    assert ledger.get_operation(_KEY_ONE).state is OperationState.UNKNOWN
+    with pytest.raises(CoordinatorError) as blocked:
+        await coordinator.apply(_store_plan(ledger, seed=2), _KEY_TWO)
+    assert blocked.value.code is CoordinatorErrorCode.TARGET_OPERATION_UNRESOLVED
+    bridge.reconciliation = ReconciliationClassification.NONE
+    assert (await coordinator.apply(plan_id, _KEY_ONE)).state is OperationState.UNKNOWN
+    assert len(bridge.mutation_calls) == len(bridge.reconcile_calls) == 1
+
+
+async def test_create_with_names_out_of_plan_order_is_unknown(tmp_path: Path) -> None:
+    bridge = ScriptedBridge()
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+    plan_id = _store_plan(ledger)
+    bridge.mutation_fields["entityNames"] = [
+        f"EnfusionMCP_{plan_id}_1",
+        f"EnfusionMCP_{plan_id}_0",
+    ]
+
+    result = await coordinator.apply(plan_id, _KEY_ONE)
+
+    assert result.state is OperationState.UNKNOWN
+    assert result.error_code is CoordinatorErrorCode.UNKNOWN_OUTCOME
+
+
+@pytest.mark.parametrize(
+    ("state", "rejection"),
+    [
+        (OperationState.UNKNOWN, "EDITOR_BUSY"),
+        (OperationState.UNKNOWN, "PROJECT_UNVERIFIED"),
+        (OperationState.ROLLBACK_FAILED, "STALE_WORLD"),
+        (OperationState.APPLIED, "LAYER_NOT_FOUND"),
+        (OperationState.PLANNED, "EDITOR_BUSY"),
+        (OperationState.SENDING, "EDITOR_BUSY"),
+    ],
+)
+async def test_read_only_rejections_keep_reason_and_durable_history(
+    tmp_path: Path, state: OperationState, rejection: str
+) -> None:
+    bridge = ScriptedBridge()
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+    plan_id = _store_plan(ledger)
+    ledger.bind_operation(plan_id=plan_id, idempotency_key=_KEY_ONE)
+    if state is not OperationState.PLANNED:
+        ledger.transition_operation(_KEY_ONE, OperationState.SENDING)
+        if state is not OperationState.SENDING:
+            ledger.transition_operation(_KEY_ONE, state)
+    before = ledger.operation_events(_KEY_ONE)
+    bridge.reconcile_fields.update(
+        status="error",
+        errorCode=rejection,
+        state="REJECTED",
+        matchingCount=0,
+        message=f"reason includes {_WORLD_ABSOLUTE_PATH}",
+    )
+
+    result = await coordinator.reconcile(plan_id, _KEY_ONE)
+
+    assert result.state is state
+    assert result.error_code == rejection
+    assert result.message == f"Workbench rejected read-only reconciliation ({rejection})"
+    assert result.created_count == result.matched_count == 0
+    assert ledger.operation_events(_KEY_ONE) == before
+    assert bridge.mutation_calls == []
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"state": "REJECTED", "status": "error", "errorCode": "LAYER_LOCKED", "matchingCount": 0},
+        {"state": "REJECTED", "status": "error", "errorCode": "EDITOR_BUSY", "matchingCount": 1},
+        {"state": "CHANGED", "status": "error", "errorCode": "PARTIAL_OPERATION"},
+        {"state": "CHANGED", "status": "error", "errorCode": "ENTITY_CONFLICT"},
+        {"rollbackVerified": True},
+        {"expectedCount": 3},
+    ],
+)
+async def test_inconsistent_reconciliation_reply_cannot_clear_unknown(
+    tmp_path: Path, fields: dict[str, JsonValue]
+) -> None:
+    bridge = ScriptedBridge()
+    bridge.mutation_error = TimeoutError("lost reply")
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+    plan_id = _store_plan(ledger)
+    assert (await coordinator.apply(plan_id, _KEY_ONE)).state is OperationState.UNKNOWN
+    bridge.reconcile_fields = fields
+    before = ledger.operation_events(_KEY_ONE)
+
+    result = await coordinator.apply(plan_id, _KEY_ONE)
+
+    assert result.state is OperationState.UNKNOWN
+    assert result.error_code is CoordinatorErrorCode.BRIDGE_PROTOCOL_ERROR
+    assert result.created_count == result.matched_count == 0
+    assert ledger.operation_events(_KEY_ONE) == before
+    assert len(bridge.mutation_calls) == len(bridge.reconcile_calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -917,7 +1213,7 @@ async def test_reconcile_none_cannot_verify_cleanup_after_partial_or_failed_roll
 ) -> None:
     bridge = ScriptedBridge()
     bridge.mutation_state = initial_state
-    bridge.mutation_created_count = 1
+    bridge.mutation_created_count = 1 if initial_state == "ROLLBACK_FAILED" else 0
     coordinator, ledger = _coordinator(tmp_path, bridge)
     plan_id = _store_plan(ledger)
     first = await coordinator.apply(plan_id, _KEY_ONE)
@@ -1021,6 +1317,9 @@ async def test_proven_pre_send_failure_allows_only_explicit_same_key_create_retr
     assert first.state is OperationState.PRE_SEND_FAILED
     assert first.error_code is CoordinatorErrorCode.PRE_SEND_FAILED
     assert ledger.get_operation(_KEY_ONE).state is OperationState.PRE_SEND_FAILED
+    from_state, to_state, detail = ledger.operation_events(_KEY_ONE)[-1]
+    assert (from_state, to_state) == ("SENDING", "PRE_SEND_FAILED")
+    assert detail is not None and detail.startswith("mutation request proven unsent:")
     assert len(bridge.mutation_calls) == 1
 
     with pytest.raises(CoordinatorError) as conflict:
@@ -1067,6 +1366,179 @@ async def test_cancellation_after_sending_is_durably_unknown(tmp_path: Path) -> 
     assert ledger.get_operation(_KEY_ONE).state is OperationState.UNKNOWN
 
 
+async def test_real_net_api_cancellation_is_fenced_and_replay_only_reconciles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies = ScriptedBridge()
+    replies.reconciliation = ReconciliationClassification.NONE
+    sent = asyncio.Event()
+    closed: list[str] = []
+    requests: list[str] = []
+
+    class WorkbenchWriter:
+        def __init__(self, reader: asyncio.StreamReader) -> None:
+            self.reader = reader
+            self.payload: dict[str, JsonValue] = {}
+            self.request_kind = ""
+
+        def is_closing(self) -> bool:
+            return False
+
+        def can_write_eof(self) -> bool:
+            return False
+
+        def write(self, data: bytes) -> None:
+            _, offset = decode_int32_le(data)
+            _, offset = decode_pascal_string(data, offset)
+            _, offset = decode_pascal_string(data, offset)
+            payload_text, _ = decode_pascal_string(data, offset)
+            self.payload = json.loads(payload_text)
+
+        async def drain(self) -> None:
+            reply: JsonValue
+            if self.payload["APIFunc"] == "EnfusionMCP_GetContext":
+                self.request_kind = "context"
+                reply = _context_response()
+            elif self.payload["mode"] == "create":
+                self.request_kind = "create"
+                requests.append(self.request_kind)
+                sent.set()
+                return
+            else:
+                assert self.payload["mode"] == "reconcile"
+                self.request_kind = "reconcile"
+                reply = await replies.call_reconcile(VEGETATION_ENDPOINT, self.payload)
+            self.reader.feed_data(
+                encode_pascal_string("Ok") + encode_pascal_string(json.dumps(reply))
+            )
+            self.reader.feed_eof()
+            requests.append(self.request_kind)
+
+        def close(self) -> None:
+            closed.append(self.request_kind)
+            self.reader.feed_eof()
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def fake_connect(
+        _host: str, _port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        reader = asyncio.StreamReader()
+        return reader, cast(asyncio.StreamWriter, WorkbenchWriter(reader))
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_connect)
+    client = NetApiClient("127.0.0.1", 5775)
+    coordinator, ledger = _coordinator(tmp_path, client)
+    plan_id = _store_plan(ledger)
+    invocation = asyncio.create_task(coordinator.apply(plan_id, _KEY_ONE))
+    await asyncio.wait_for(sent.wait(), timeout=2)
+    invocation.cancel("caller cancelled apply")
+
+    with pytest.raises(asyncio.CancelledError, match="caller cancelled apply"):
+        await invocation
+    assert ledger.get_operation(_KEY_ONE).state is OperationState.UNKNOWN
+    assert "cancelled after durable SENDING" in (ledger.get_operation(_KEY_ONE).detail or "")
+    with pytest.raises(CoordinatorError) as fenced:
+        await coordinator.apply(_store_plan(ledger, seed=2), _KEY_TWO)
+    assert fenced.value.code is CoordinatorErrorCode.TARGET_OPERATION_UNRESOLVED
+    recovered = await coordinator.apply(plan_id, _KEY_ONE)
+    assert recovered.reconciled and recovered.state is OperationState.UNKNOWN
+    assert requests == closed == ["context", "create", "reconcile"]
+
+
+async def test_geometry_validation_runs_off_loop_with_caller_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = ScriptedBridge()
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+    plan_id = _store_plan(ledger)
+    loop_thread = threading.get_ident()
+    caller_context = ContextVar[str]("caller_context")
+    validations: list[int] = []
+
+    def validate_off_loop(points: Sequence[Vec3]) -> ValidatedPolygon:
+        assert threading.get_ident() != loop_thread
+        assert caller_context.get() == "test operation"
+        validations.append(len(bridge.read_calls))
+        return validate_polygon(points)
+
+    monkeypatch.setattr(coordinator_module, "validate_polygon", validate_off_loop)
+    token = caller_context.set("test operation")
+    try:
+        created = await coordinator.apply(plan_id, _KEY_ONE)
+        reconciled = await coordinator.reconcile(plan_id, _KEY_ONE)
+    finally:
+        caller_context.reset(token)
+
+    assert created.ok and reconciled.ok
+    assert validations == [0, 1, 1]  # Stored plan, live preflight, stored plan on reconcile.
+
+
+async def test_repeated_cancellation_during_claim_holds_lock_and_never_sends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = ScriptedBridge()
+    bridge.reconciliation = ReconciliationClassification.NONE
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+    plan_id = _store_plan(ledger)
+    _, independent_locks, scope = _components(tmp_path)
+    claim_started = asyncio.Event()
+    release_claim = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    transition = ledger.transition_operation
+
+    def pause_claim(
+        operation_id: str,
+        to_state: OperationState,
+        *,
+        expected_state: OperationState,
+        target_endpoint: str,
+        detail: str | None,
+    ) -> OperationRecord:
+        assert threading.get_ident() != loop_thread
+        updated = transition(
+            operation_id,
+            to_state,
+            expected_state=expected_state,
+            target_endpoint=target_endpoint,
+            detail=detail,
+        )
+        if to_state is OperationState.SENDING:
+            loop.call_soon_threadsafe(claim_started.set)
+            assert release_claim.wait(timeout=5), "test must release the worker"
+        return updated
+
+    monkeypatch.setattr(ledger, "transition_operation", pause_claim)
+    invocation = asyncio.create_task(coordinator.apply(plan_id, _KEY_ONE))
+    try:
+        await asyncio.wait_for(claim_started.wait(), timeout=5)
+        for reason in ("cancel apply", "cancel again"):
+            assert invocation.cancel(reason)
+            checkpoint = asyncio.Event()
+            loop.call_soon(checkpoint.set)
+            await checkpoint.wait()
+            assert not invocation.done()
+        with pytest.raises(LockTimeoutError):
+            async with independent_locks.exclusive(scope, wait_limit=0):
+                pytest.fail("endpoint lock escaped the still-running claim")
+        assert bridge.mutation_calls == []
+    finally:
+        release_claim.set()
+    with pytest.raises(asyncio.CancelledError, match="cancel apply"):
+        await invocation
+
+    assert bridge.mutation_calls == []
+    assert ledger.get_operation(_KEY_ONE).state is OperationState.SENDING
+    with pytest.raises(CoordinatorError) as fenced:
+        await coordinator.apply(_store_plan(ledger, seed=2), _KEY_TWO)
+    assert fenced.value.code is CoordinatorErrorCode.TARGET_OPERATION_UNRESOLVED
+    result = await coordinator.apply(plan_id, _KEY_ONE)
+    assert result.reconciled and result.state is OperationState.UNKNOWN
+    assert bridge.mutation_calls == []
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -1076,6 +1548,9 @@ async def test_cancellation_after_sending_is_durably_unknown(tmp_path: Path) -> 
         ("constraints.minSpacingUm", 0),
         ("context.currentSubscene", True),
         ("context.bridgeBuildId", "old-bridge"),
+        ("context.targetScopeDigest", "b" * 64),
+        ("context.worldAbsolutePath", r"C:\another-project\world.ent"),
+        ("schemaVersion", 1),
         ("shape.hash", "d" * 64),
         ("placements", []),
     ],
@@ -1085,7 +1560,7 @@ async def test_invalid_stored_plan_never_binds_or_calls_bridge(
 ) -> None:
     bridge = ScriptedBridge()
     coordinator, ledger = _coordinator(tmp_path, bridge)
-    payload = _plan_payload()
+    payload = _plan_payload(tmp_path)
     _set_plan_field(payload, field, value)
     plan = ledger.save_plan(payload, created_at=_CREATED, expires_at=_EXPIRES)
 
@@ -1093,6 +1568,8 @@ async def test_invalid_stored_plan_never_binds_or_calls_bridge(
         await coordinator.apply(plan.plan_id, _KEY_ONE)
 
     assert captured.value.code is CoordinatorErrorCode.INVALID_STORED_PLAN
+    if field == "context.worldAbsolutePath":
+        assert isinstance(value, str) and value not in str(captured.value)
     assert ledger.get_operation_for_plan(plan.plan_id) is None
     assert bridge.read_calls == []
     assert bridge.mutation_calls == []
@@ -1104,7 +1581,7 @@ async def test_stored_prefab_outside_running_exact_catalog_never_reaches_bridge(
 ) -> None:
     bridge = ScriptedBridge()
     coordinator, ledger = _coordinator(tmp_path, bridge)
-    payload = _plan_payload()
+    payload = _plan_payload(tmp_path)
     placements = payload["placements"]
     assert isinstance(placements, list)
     first = placements[0]
@@ -1140,6 +1617,7 @@ async def test_running_server_identity_mismatch_stops_before_binding_or_bridge(
         expected_catalog_hash=catalog_hash,
         expected_prefabs=_ALLOWED_PREFABS,
         expected_world_path=world_path,
+        validate_observed_world_path=_validate_world_path,
     )
     plan_id = _store_plan(ledger)
 
@@ -1150,6 +1628,29 @@ async def test_running_server_identity_mismatch_stops_before_binding_or_bridge(
     assert ledger.get_operation_for_plan(plan_id) is None
     assert bridge.mutation_calls == []
     assert bridge.reconcile_calls == []
+
+
+async def test_same_world_in_another_project_cannot_create_or_reconcile(tmp_path: Path) -> None:
+    bridge = ScriptedBridge()
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+    other_bridge = ScriptedBridge()
+    other, _ = _coordinator(tmp_path, other_bridge, project_dir="duplicate-project")
+    plan_id = _store_plan(ledger)
+
+    with pytest.raises(CoordinatorError, match="different configured Workbench target") as create:
+        await other.apply(plan_id, _KEY_ONE)
+    assert create.value.code is CoordinatorErrorCode.INVALID_STORED_PLAN
+    assert ledger.get_operation_for_plan(plan_id) is None
+
+    assert (await coordinator.apply(plan_id, _KEY_ONE)).ok
+    before = ledger.operation_events(_KEY_ONE)
+    for apply_or_reconcile in (other.apply, other.reconcile):
+        with pytest.raises(CoordinatorError, match="different configured Workbench target") as poll:
+            await apply_or_reconcile(plan_id, _KEY_ONE)
+        assert poll.value.code is CoordinatorErrorCode.INVALID_STORED_PLAN
+    assert other_bridge.read_calls == []
+    assert other_bridge.mutation_calls == other_bridge.reconcile_calls == []
+    assert ledger.operation_events(_KEY_ONE) == before
 
 
 async def test_two_independent_client_coordinators_serialize_mutations(tmp_path: Path) -> None:
@@ -1259,7 +1760,7 @@ async def test_unresolved_target_blocks_other_plan_before_context_or_mutation(
 ) -> None:
     bridge = ScriptedBridge()
     bridge.mutation_state = unresolved_state
-    bridge.mutation_created_count = 1
+    bridge.mutation_created_count = 1 if unresolved_state == "ROLLBACK_FAILED" else 0
     coordinator, ledger = _coordinator(tmp_path, bridge)
     first_plan = _store_plan(ledger, seed=1)
     second_plan = _store_plan(ledger, seed=2)
@@ -1312,6 +1813,167 @@ async def test_key_bound_to_another_plan_conflicts_before_context(tmp_path: Path
     assert captured.value.blocking_operation == ledger.get_operation(_KEY_ONE)
     assert len(bridge.read_calls) == read_count
     assert len(bridge.mutation_calls) == 1
+
+
+@pytest.mark.parametrize("legacy_binding", [False, True])
+async def test_cross_endpoint_binding_race_rejects_the_losing_sender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_binding: bool
+) -> None:
+    losing_bridge = ScriptedBridge()
+    losing_coordinator, ledger = _coordinator(tmp_path, losing_bridge)
+    peer_ledger, _, peer_scope = _components(tmp_path, port=5776)
+    plan_id = _store_plan(ledger)
+    if legacy_binding:
+        ledger.bind_operation(plan_id=plan_id, idempotency_key=_KEY_ONE)
+    losing_preflight = losing_bridge.call
+
+    async def preflight_after_peer_claim(
+        api_func: str, params: Mapping[str, JsonValue] | None = None
+    ) -> JsonValue:
+        response = await losing_preflight(api_func, params)
+        # Exercise the durable claim independently of the schema-2 scope guard.
+        peer_ledger.bind_operation(
+            plan_id=plan_id, idempotency_key=_KEY_ONE, target_endpoint=peer_scope.endpoint_canonical
+        )
+        peer_ledger.transition_operation(
+            _KEY_ONE, OperationState.SENDING, target_endpoint=peer_scope.endpoint_canonical
+        )
+        return response
+
+    monkeypatch.setattr(losing_bridge, "call", preflight_after_peer_claim)
+    with pytest.raises(CoordinatorError, match="different Workbench endpoint") as captured:
+        await losing_coordinator.apply(plan_id, _KEY_ONE)
+
+    assert captured.value.code is CoordinatorErrorCode.OPERATION_CONFLICT
+    assert losing_bridge.mutation_calls == losing_bridge.reconcile_calls == []
+    with pytest.raises(CoordinatorError, match="different Workbench endpoint"):
+        await losing_coordinator.reconcile(plan_id, _KEY_ONE)
+    assert losing_bridge.reconcile_calls == []
+    assert ledger.get_operation(_KEY_ONE).state is OperationState.SENDING
+    assert ledger.inspect_operation(operation_id=_KEY_ONE).target_endpoint == (
+        peer_scope.endpoint_canonical
+    )
+
+
+async def test_binding_completed_by_peer_only_reconciles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = ScriptedBridge()
+    bridge.reconciliation = ReconciliationClassification.NONE
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+    plan_id = _store_plan(ledger)
+    bind = ledger.bind_operation
+    transition = ledger.transition_operation
+
+    def bind_with_peer_claim(
+        *, plan_id: str, idempotency_key: str, target_endpoint: str
+    ) -> OperationRecord:
+        operation = bind(
+            plan_id=plan_id, idempotency_key=idempotency_key, target_endpoint=target_endpoint
+        )
+        return transition(
+            operation.operation_id,
+            OperationState.SENDING,
+            expected_state=OperationState.PLANNED,
+            target_endpoint=target_endpoint,
+        )
+
+    monkeypatch.setattr(ledger, "bind_operation", bind_with_peer_claim)
+    result = await coordinator.apply(plan_id, _KEY_ONE)
+
+    assert result.state is OperationState.UNKNOWN
+    assert result.reconciled
+    assert bridge.mutation_calls == []
+    assert len(bridge.reconcile_calls) == 1
+    assert [event[:2] for event in ledger.operation_events(_KEY_ONE)] == [
+        ("PLANNED", "SENDING"),
+        ("SENDING", "UNKNOWN"),
+    ]
+
+
+async def test_failed_claim_rechecks_binding_before_reconciling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = ScriptedBridge()
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+    peer_ledger, _, peer_scope = _components(tmp_path, port=5776)
+    plan_id = _store_plan(ledger)
+    ledger.bind_operation(plan_id=plan_id, idempotency_key=_KEY_ONE)
+    transition = ledger.transition_operation
+
+    def claim_with_endpoint_race(
+        operation_id: str,
+        to_state: OperationState,
+        *,
+        expected_state: OperationState,
+        target_endpoint: str,
+        detail: str | None,
+    ) -> OperationRecord:
+        assert to_state is OperationState.SENDING
+        peer_ledger.transition_operation(operation_id, OperationState.PRE_SEND_FAILED)
+        try:
+            return transition(
+                operation_id,
+                to_state,
+                expected_state=expected_state,
+                detail=detail,
+                target_endpoint=target_endpoint,
+            )
+        except InvalidOperationTransitionError:
+            peer_ledger.transition_operation(
+                operation_id, OperationState.SENDING, target_endpoint=peer_scope.endpoint_canonical
+            )
+            raise
+
+    monkeypatch.setattr(ledger, "transition_operation", claim_with_endpoint_race)
+    with pytest.raises(CoordinatorError, match="different Workbench endpoint") as captured:
+        await coordinator.apply(plan_id, _KEY_ONE)
+
+    assert captured.value.code is CoordinatorErrorCode.OPERATION_CONFLICT
+    assert bridge.mutation_calls == bridge.reconcile_calls == []
+    assert ledger.get_operation(_KEY_ONE).state is OperationState.SENDING
+
+
+async def test_retired_operation_cannot_be_replayed_or_reconciled(tmp_path: Path) -> None:
+    bridge = ScriptedBridge()
+    bridge.mutation_error = TimeoutError("lost reply")
+    coordinator, ledger = _coordinator(tmp_path, bridge)
+    _, locks, scope = _components(tmp_path)
+    plan_id = _store_plan(ledger)
+    assert (await coordinator.apply(plan_id, _KEY_ONE)).state is OperationState.UNKNOWN
+    before = ledger.inspect_operation(operation_id=_KEY_ONE)
+    with locks.sync_lock(scope, LockMode.EXCLUSIVE) as handle:
+        retired = ledger.retire_operation(
+            plan_id=plan_id,
+            operation_id=_KEY_ONE,
+            target_scope=scope,
+            expected_state=OperationState.UNKNOWN,
+            expected_event_id=before.events[-1].event_id,
+            evidence=RetirementEvidence(
+                target_scope_digest=scope.digest,
+                operator="fixture operator",
+                reviewed_by="fixture reviewer",
+                backup_reference="fixture backup",
+                clients_quiesced_reference="fixture quiescence",
+                queued_actions_excluded_reference="fixture queue inspection",
+                verified_project_state_reference="fixture project inspection",
+                decision_reference="fixture decision",
+            ),
+            target_lock=handle,
+        )
+
+    for apply_or_reconcile in (coordinator.apply, coordinator.reconcile):
+        with pytest.raises(CoordinatorError, match="binding is permanently retired") as captured:
+            await apply_or_reconcile(plan_id, _KEY_ONE)
+        assert captured.value.code is CoordinatorErrorCode.OPERATION_CONFLICT
+    assert len(bridge.mutation_calls) == 1
+    assert bridge.reconcile_calls == []
+    after = ledger.inspect_operation(operation_id=_KEY_ONE)
+    assert after.operation == before.operation
+    assert after.events == before.events
+    assert after.retirement == retired
+    bridge.mutation_error = None
+    assert (await coordinator.apply(_store_plan(ledger, seed=2), _KEY_TWO)).ok
 
 
 @pytest.mark.parametrize(

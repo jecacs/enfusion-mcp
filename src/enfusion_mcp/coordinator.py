@@ -14,7 +14,9 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, Protocol
@@ -25,6 +27,8 @@ from enfusion_mcp.bridge_models import (
     BRIDGE_BUILD_ID,
     BRIDGE_PROTOCOL_VERSION,
     MAX_PLACEMENTS,
+    MAX_WORLD_ABSOLUTE_PATH_LENGTH,
+    MAX_WORLD_RESOURCE_LENGTH,
     BridgeContextResponse,
     BridgeVegetationApplyRequest,
     BridgeVegetationApplyResponse,
@@ -33,6 +37,7 @@ from enfusion_mcp.ledger import (
     MAX_DETAIL_LENGTH,
     InvalidOperationTransitionError,
     Ledger,
+    LedgerError,
     OperationConflictError,
     OperationNotFoundError,
     OperationRecord,
@@ -47,6 +52,7 @@ from enfusion_mcp.ledger import (
 from enfusion_mcp.locking import LockError, TargetLockManager, TargetScope
 from enfusion_mcp.models import Vec3
 from enfusion_mcp.net_api import JsonValue, NetApiError
+from enfusion_mcp.offload import run_blocking
 from enfusion_mcp.path_types import ResourceName
 from enfusion_mcp.planner import (
     ALGORITHM_VERSION,
@@ -72,6 +78,7 @@ MAX_DIAGNOSTIC_CHARS: Final = 2048
 MAX_ABS_COORDINATE_UNITS: Final = round(MAX_ABS_COORDINATE_M * COORDINATE_SCALE)
 _HASH_RE: Final = re.compile(r"^[0-9a-f]{64}$")
 _ALLOWED_LAYERS: Final = frozenset({"MCP_Preview", "MCP_Vegetation"})
+_SENDABLE_STATES: Final = frozenset({OperationState.PLANNED, OperationState.PRE_SEND_FAILED})
 
 
 class CoordinatorErrorCode(StrEnum):
@@ -128,19 +135,6 @@ class ReconciliationClassification(StrEnum):
     NONE = "NONE"
 
 
-class BridgeResponseState(StrEnum):
-    """Unified states emitted by the staged Enforce apply handler."""
-
-    COMPLETE = "COMPLETE"
-    NONE = "NONE"
-    PARTIAL = "PARTIAL"
-    CHANGED = "CHANGED"
-    ROLLBACK_VERIFIED = "ROLLBACK_VERIFIED"
-    ROLLBACK_FAILED = "ROLLBACK_FAILED"
-    UNKNOWN = "UNKNOWN"
-    REJECTED = "REJECTED"
-
-
 class BridgeClient(Protocol):
     """Narrow structural contract implemented by :class:`NetApiClient` and fakes."""
 
@@ -178,6 +172,7 @@ class ApplyResult:
     classification: ReconciliationClassification | None = None
     error_code: CoordinatorErrorCode | str | None = None
     message: str | None = None
+    matched_count: int = 0
 
     @property
     def ok(self) -> bool:
@@ -202,6 +197,8 @@ class _TrustedPlan:
     plan_id: str
     catalog_hash: str
     world_path: str
+    world_absolute_path: str
+    target_scope_digest: str
     bridge_build_id: str
     subscene: int
     current_layer_id: int
@@ -218,7 +215,9 @@ class _TrustedPlan:
     terrain_y_epsilon: float
     placements: tuple[_Placement, ...]
 
-    def envelope(self, *, mode: str, operation_id: str) -> dict[str, JsonValue]:
+    def envelope(
+        self, *, mode: str, operation_id: str, shape_points_world: tuple[Vec3, ...]
+    ) -> dict[str, JsonValue]:
         if mode not in {"create", "reconcile"}:  # trusted-code assertion
             raise ValueError(f"unsupported vegetation operation mode: {mode}")
         wire: dict[str, JsonValue] = {
@@ -228,8 +227,15 @@ class _TrustedPlan:
             "bridgeBuildId": self.bridge_build_id,
             "catalogHash": self.catalog_hash,
             "worldPath": self.world_path,
+            "worldAbsolutePath": self.world_absolute_path,
             "subscene": self.subscene,
             "targetLayer": self.target_layer,
+            "targetLayerId": self.current_layer_id,
+            "selectedName": self.shape_name,
+            "selectedClass": self.shape_class,
+            "shapePointsWorld": [
+                {"x": point.x, "y": point.y, "z": point.z} for point in shape_points_world
+            ],
             "count": len(self.placements),
             "minSpacingM": self.min_spacing_m,
             "maxSlopeDeg": self.max_slope_deg,
@@ -252,37 +258,10 @@ class _TrustedPlan:
 
 
 @dataclass(frozen=True, slots=True)
-class _MutationReport:
-    state: BridgeResponseState
-    error_code: str
-    created_count: int
-    detail: str | None
-
-
-@dataclass(frozen=True, slots=True)
 class _ReconciliationReport:
     classification: ReconciliationClassification
     matched_count: int
     detail: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class _UnifiedBridgeReport:
-    status: str
-    error_code: str
-    message: str
-    state: BridgeResponseState
-    expected_count: int
-    matching_count: int
-    created_count: int
-    rollback_verified: bool
-    entity_names: tuple[str, ...]
-
-    @property
-    def detail(self) -> str:
-        if self.error_code:
-            return f"{self.error_code}: {self.message}"
-        return self.message
 
 
 class ApplyCoordinator:
@@ -298,6 +277,7 @@ class ApplyCoordinator:
         expected_catalog_hash: str,
         expected_prefabs: frozenset[str],
         expected_world_path: str,
+        validate_observed_world_path: Callable[[str], None],
         lock_wait_limit: float | None = None,
     ) -> None:
         if any(dependency is None for dependency in (ledger, lock_manager, target_scope, bridge)):
@@ -310,6 +290,8 @@ class ApplyCoordinator:
             ResourceName(prefab)
         if not expected_world_path:
             raise ValueError("expected_world_path must not be empty")
+        if not callable(validate_observed_world_path):
+            raise TypeError("validate_observed_world_path must be callable")
         if lock_wait_limit is not None and (
             not math.isfinite(lock_wait_limit) or lock_wait_limit < 0
         ):
@@ -321,10 +303,11 @@ class ApplyCoordinator:
         self._expected_catalog_hash = expected_catalog_hash
         self._expected_prefabs = expected_prefabs
         self._expected_world_path = expected_world_path
+        self._validate_observed_world_path = validate_observed_world_path
         self._lock_wait_limit = lock_wait_limit
 
     async def apply(self, plan_id: str, idempotency_key: str) -> ApplyResult:
-        """Create once for a new binding; reconcile only for every existing binding."""
+        """Create for a new or proven safe binding; reconcile after a possible effect."""
 
         key = _validated_key(idempotency_key)
         try:
@@ -356,15 +339,7 @@ class ApplyCoordinator:
             async with self._lock_manager.exclusive(
                 self._target_scope, wait_limit=self._lock_wait_limit
             ):
-                plan, trusted = self._load_plan(plan_id)
-                operation = self._ledger.get_operation_for_plan(plan.plan_id)
-                if operation is None:
-                    raise CoordinatorError(
-                        CoordinatorErrorCode.OPERATION_CONFLICT,
-                        "plan has no operation binding to reconcile",
-                    )
-                _require_same_binding(operation, key)
-                self._ledger.assert_target_binding(key, self._target_scope.endpoint_canonical)
+                trusted, operation = await run_blocking(self._load_reconciliation, plan_id, key)
                 return await self._reconcile_locked(trusted, operation)
         except LockError as exc:
             raise CoordinatorError(
@@ -375,6 +350,30 @@ class ApplyCoordinator:
             raise CoordinatorError(CoordinatorErrorCode.OPERATION_CONFLICT, str(exc)) from exc
 
     async def _apply_locked(self, plan_id: str, key: str) -> ApplyResult:
+        trusted, operation = await run_blocking(self._prepare_apply, plan_id, key)
+        if operation is not None and operation.state not in _SENDABLE_STATES:
+            return await self._reconcile_locked(trusted, operation)
+
+        shape_points_world = await self._preflight_new_plan(trusted)
+        claimed, envelope = await run_blocking(
+            self._claim_create, trusted, key, operation, shape_points_world=shape_points_world
+        )
+        if envelope is None:
+            return await self._reconcile_locked(trusted, claimed)
+        return await self._send_create(trusted, claimed, envelope)
+
+    def _load_reconciliation(self, plan_id: str, key: str) -> tuple[_TrustedPlan, OperationRecord]:
+        plan, trusted = self._load_plan(plan_id)
+        operation = self._ledger.get_operation_for_plan(plan.plan_id)
+        if operation is None:
+            raise CoordinatorError(
+                CoordinatorErrorCode.OPERATION_CONFLICT,
+                "plan has no operation binding to reconcile",
+            )
+        _require_same_binding(operation, key)
+        return trusted, operation
+
+    def _prepare_apply(self, plan_id: str, key: str) -> tuple[_TrustedPlan, OperationRecord | None]:
         plan, trusted = self._load_plan(plan_id)
         try:
             bound_key = self._ledger.get_operation(key)
@@ -390,17 +389,9 @@ class ApplyCoordinator:
         existing = self._ledger.get_operation_for_plan(plan.plan_id)
         if existing is not None:
             _require_same_binding(existing, key)
+            if existing.state not in _SENDABLE_STATES:
+                return trusted, existing
             self._ledger.assert_target_binding(key, self._target_scope.endpoint_canonical)
-            if existing.state in {OperationState.PLANNED, OperationState.PRE_SEND_FAILED}:
-                if plan.is_expired():
-                    raise CoordinatorError(
-                        CoordinatorErrorCode.PLAN_EXPIRED,
-                        f"plan {plan.plan_id} has expired",
-                    )
-                self._ledger.assert_target_sendable(key, self._target_scope.endpoint_canonical)
-                await self._preflight_new_plan(trusted)
-                return await self._send_create(trusted, existing)
-            return await self._reconcile_locked(trusted, existing)
 
         # Expiry is checked before even the read-only context request.  The
         # ledger checks it again at bind time to close the race while preflight
@@ -411,51 +402,57 @@ class ApplyCoordinator:
                 f"plan {plan.plan_id} has expired",
             )
         self._ledger.assert_target_sendable(key, self._target_scope.endpoint_canonical)
-        await self._preflight_new_plan(trusted)
+        return trusted, existing
 
-        try:
+    def _claim_create(
+        self,
+        trusted: _TrustedPlan,
+        key: str,
+        operation: OperationRecord | None,
+        *,
+        shape_points_world: tuple[Vec3, ...],
+    ) -> tuple[OperationRecord, dict[str, JsonValue] | None]:
+        """Claim a new send or return the binding for read-only observation."""
+
+        if operation is None:
             operation = self._ledger.bind_operation(
-                plan_id=plan.plan_id,
+                plan_id=trusted.plan_id,
                 idempotency_key=key,
+                target_endpoint=self._target_scope.endpoint_canonical,
             )
-        except PlanExpiredError as exc:
-            raise CoordinatorError(CoordinatorErrorCode.PLAN_EXPIRED, str(exc)) from exc
-        except OperationConflictError as exc:
-            raise CoordinatorError(CoordinatorErrorCode.OPERATION_CONFLICT, str(exc)) from exc
-
-        return await self._send_create(trusted, operation)
+        if operation.state not in _SENDABLE_STATES:
+            return operation, None
+        # Validate the real staged-wire model before recording the send claim.
+        envelope = trusted.envelope(
+            mode="create",
+            operation_id=operation.operation_id,
+            shape_points_world=shape_points_world,
+        )
+        # This compare-and-transition is the durable single-sender claim.
+        try:
+            operation = self._transition_bound_operation(operation, OperationState.SENDING)
+        except InvalidOperationTransitionError:
+            return self._ledger.get_operation(operation.operation_id), None
+        return operation, envelope
 
     async def _send_create(
         self,
         trusted: _TrustedPlan,
         operation: OperationRecord,
+        envelope: dict[str, JsonValue],
     ) -> ApplyResult:
         """Send once after a new or proven-pre-send-failed operation claim."""
-
-        # Validate the real staged-wire model before recording the send claim.
-        envelope = trusted.envelope(mode="create", operation_id=operation.operation_id)
-        # This compare-and-transition is the durable single-sender claim.
-        try:
-            operation = self._ledger.transition_operation(
-                operation.operation_id,
-                OperationState.SENDING,
-                expected_state=operation.state,
-                target_endpoint=self._target_scope.endpoint_canonical,
-            )
-        except InvalidOperationTransitionError:
-            operation = self._ledger.get_operation(operation.operation_id)
-            return await self._reconcile_locked(trusted, operation)
 
         try:
             raw_report = await self._bridge.call_mutation(VEGETATION_ENDPOINT, envelope)
         except NetApiError as exc:
             if not exc.send_started:
-                failed = self._ledger.transition_operation(
-                    operation.operation_id,
+                failed = await run_blocking(
+                    self._transition_bound_operation,
+                    operation,
                     OperationState.PRE_SEND_FAILED,
-                    expected_state=OperationState.SENDING,
                     detail=_bounded_diagnostic(
-                        f"mutation transport failed before send: {exc}", limit=MAX_DETAIL_LENGTH
+                        f"mutation request proven unsent: {exc}", limit=MAX_DETAIL_LENGTH
                     ),
                 )
                 return _failed_result(
@@ -465,17 +462,22 @@ class ApplyCoordinator:
                         "mutation request was proven unsent; an explicit same-key retry is safe"
                     ),
                 )
-            unknown = self._mark_unknown(operation, str(exc))
+            unknown = await run_blocking(self._mark_unknown, operation, str(exc))
             return _failed_result(
                 unknown,
                 code=CoordinatorErrorCode.UNKNOWN_OUTCOME,
                 message="mutation outcome is unknown; retry the same key to reconcile only",
             )
         except asyncio.CancelledError:
-            self._mark_unknown(operation, "mutation task cancelled after durable SENDING")
+            # A failed write leaves SENDING fenced and must preserve task cancellation.
+            with suppress(asyncio.CancelledError, LedgerError, sqlite3.Error, OSError):
+                await run_blocking(
+                    self._mark_unknown, operation, "mutation task cancelled after durable SENDING"
+                )
             raise
         except Exception as exc:  # bridge may have crossed the send boundary
-            unknown = self._mark_unknown(
+            unknown = await run_blocking(
+                self._mark_unknown,
                 operation,
                 f"mutation call did not return a provable outcome: {type(exc).__name__}: {exc}",
             )
@@ -485,9 +487,15 @@ class ApplyCoordinator:
                 message="mutation outcome is unknown; retry the same key to reconcile only",
             )
 
+        return await run_blocking(self._finish_create, trusted, operation, raw_report)
+
+    def _finish_create(
+        self, trusted: _TrustedPlan, operation: OperationRecord, raw_report: JsonValue
+    ) -> ApplyResult:
         try:
-            report = _parse_mutation_report(
+            report = _parse_bridge_response(
                 raw_report,
+                mode="create",
                 plan_id=trusted.plan_id,
                 operation_id=operation.operation_id,
                 expected_count=len(trusted.placements),
@@ -499,12 +507,12 @@ class ApplyCoordinator:
             return _failed_result(
                 unknown,
                 code=CoordinatorErrorCode.UNKNOWN_OUTCOME,
-                message=f"mutation response was not trustworthy: {exc}",
+                message="invalid apply reply. Retry the same key to reconcile.",
             )
         return self._record_mutation_report(operation, report)
 
-    async def _preflight_new_plan(self, trusted: _TrustedPlan) -> None:
-        """Re-bind a new operation to the current selected Shape, read-only."""
+    async def _preflight_new_plan(self, trusted: _TrustedPlan) -> tuple[Vec3, ...]:
+        """Validate and return the read-only selection observed before create."""
 
         try:
             raw_context = await self._bridge.call(CONTEXT_ENDPOINT)
@@ -513,20 +521,24 @@ class ApplyCoordinator:
         except Exception as exc:
             raise CoordinatorError(
                 CoordinatorErrorCode.CONTEXT_PREFLIGHT_FAILED,
-                f"read-only Workbench context preflight failed: {type(exc).__name__}: {exc}",
+                f"read-only Workbench context preflight failed: {type(exc).__name__}",
             ) from exc
+        return await run_blocking(self._validate_preflight_context, trusted, raw_context)
+
+    def _validate_preflight_context(
+        self, trusted: _TrustedPlan, raw_context: JsonValue
+    ) -> tuple[Vec3, ...]:
         try:
             context = BridgeContextResponse.model_validate(raw_context)
         except ValidationError as exc:
             raise CoordinatorError(
                 CoordinatorErrorCode.CONTEXT_PREFLIGHT_FAILED,
-                f"EnfusionMCP_GetContext response failed strict validation: {exc}",
+                "EnfusionMCP_GetContext response failed strict validation",
             ) from exc
         if context.status != "ok":
             raise CoordinatorError(
                 CoordinatorErrorCode.CONTEXT_PREFLIGHT_FAILED,
-                f"EnfusionMCP_GetContext rejected preflight: "
-                f"{context.error_code}: {context.message}",
+                f"EnfusionMCP_GetContext rejected preflight ({context.error_code})",
             )
 
         checks = (
@@ -559,6 +571,8 @@ class ApplyCoordinator:
                 context.active_layer_path == trusted.active_layer_path == trusted.target_layer,
                 "the immutable target layer is no longer active",
             ),
+            (not context.active_layer_locked, "the active target layer is locked"),
+            (context.create_enabled, "the bridge build has disabled vegetation creation"),
             (context.selection_count == 1, "exactly one Shape must remain selected"),
             (context.selected_name == trusted.shape_name, "selected Shape name changed"),
             (context.selected_class == trusted.shape_class, "selected Shape class changed"),
@@ -568,6 +582,14 @@ class ApplyCoordinator:
         for matches, message in checks:
             if not matches:
                 raise CoordinatorError(CoordinatorErrorCode.STALE_CONTEXT, message)
+
+        self._check_observed_world_path(
+            context.world_absolute_path, code=CoordinatorErrorCode.STALE_CONTEXT
+        )
+        if context.world_absolute_path != trusted.world_absolute_path:
+            raise CoordinatorError(
+                CoordinatorErrorCode.STALE_CONTEXT, "the observed world path changed after planning"
+            )
 
         points = tuple(
             Vec3(x=point.x, y=point.y, z=point.z) for point in context.shape_points_world
@@ -584,42 +606,77 @@ class ApplyCoordinator:
                 CoordinatorErrorCode.STALE_CONTEXT,
                 "selected Shape world-coordinate hash changed after planning",
             )
+        # Preserve the observed coordinates for the handler's exact recheck.
+        return points
 
     async def _reconcile_locked(
         self,
         trusted: _TrustedPlan,
         operation: OperationRecord,
     ) -> ApplyResult:
-        current = self._prepare_for_reconciliation(operation)
-        envelope = trusted.envelope(mode="reconcile", operation_id=current.operation_id)
+        envelope = await run_blocking(self._reconcile_envelope, trusted, operation)
         try:
             raw_report = await self._bridge.call_reconcile(VEGETATION_ENDPOINT, envelope)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             return _failed_result(
-                current,
+                operation,
                 code=CoordinatorErrorCode.RECONCILIATION_FAILED,
-                message=f"read-only reconciliation failed: {type(exc).__name__}: {exc}",
+                message=f"read-only reconciliation failed: {type(exc).__name__}",
                 reconciled=True,
             )
+        return await run_blocking(self._finish_reconciliation, trusted, operation, raw_report)
+
+    def _reconcile_envelope(
+        self, trusted: _TrustedPlan, operation: OperationRecord
+    ) -> dict[str, JsonValue]:
+        self._ledger.assert_target_binding(
+            operation.operation_id, self._target_scope.endpoint_canonical
+        )
+        return trusted.envelope(
+            mode="reconcile",
+            operation_id=operation.operation_id,
+            shape_points_world=trusted.shape_points_world,
+        )
+
+    def _finish_reconciliation(
+        self, trusted: _TrustedPlan, operation: OperationRecord, raw_report: JsonValue
+    ) -> ApplyResult:
         try:
-            report = _parse_reconciliation_report(
+            report = _parse_bridge_response(
                 raw_report,
+                mode="reconcile",
                 plan_id=trusted.plan_id,
-                operation_id=current.operation_id,
+                operation_id=operation.operation_id,
                 expected_count=len(trusted.placements),
                 expected_bridge_build_id=trusted.bridge_build_id,
                 expected_catalog_hash=trusted.catalog_hash,
             )
-        except BridgeProtocolError as exc:
+        except BridgeProtocolError:
             return _failed_result(
-                current,
+                operation,
                 code=CoordinatorErrorCode.BRIDGE_PROTOCOL_ERROR,
-                message=str(exc),
+                message="read-only reconciliation response did not satisfy the bridge contract",
                 reconciled=True,
             )
-        return self._record_reconciliation_report(current, report)
+        detail = _response_detail(report)
+        if report.state == "REJECTED":
+            return _failed_result(
+                operation,
+                code=report.error_code,
+                message=f"Workbench rejected read-only reconciliation ({report.error_code})",
+                reconciled=True,
+            )
+        current = self._prepare_for_reconciliation(operation)
+        return self._record_reconciliation_report(
+            current,
+            _ReconciliationReport(
+                classification=ReconciliationClassification(report.state),
+                matched_count=report.matching_count,
+                detail=detail,
+            ),
+        )
 
     def _load_plan(self, plan_id: str) -> tuple[PlanRecord, _TrustedPlan]:
         try:
@@ -650,30 +707,56 @@ class ApplyCoordinator:
                 CoordinatorErrorCode.INVALID_STORED_PLAN,
                 "stored plan world does not match the configured target",
             )
+        if trusted.target_scope_digest != self._target_scope.digest:
+            raise CoordinatorError(
+                CoordinatorErrorCode.INVALID_STORED_PLAN,
+                "stored plan belongs to a different configured Workbench target",
+            )
+        self._check_observed_world_path(
+            trusted.world_absolute_path, code=CoordinatorErrorCode.INVALID_STORED_PLAN
+        )
         return plan, trusted
+
+    def _check_observed_world_path(self, path: str, *, code: CoordinatorErrorCode) -> None:
+        try:
+            self._validate_observed_world_path(path)
+        except ValueError:
+            raise CoordinatorError(
+                code, "the observed world file could not be verified against the configured project"
+            ) from None
+
+    def _transition_bound_operation(
+        self, operation: OperationRecord, state: OperationState, *, detail: str | None = None
+    ) -> OperationRecord:
+        return self._ledger.transition_operation(
+            operation.operation_id,
+            state,
+            expected_state=operation.state,
+            detail=detail,
+            target_endpoint=self._target_scope.endpoint_canonical,
+        )
 
     def _prepare_for_reconciliation(self, operation: OperationRecord) -> OperationRecord:
         if operation.state is OperationState.SENDING:
-            return self._ledger.transition_operation(
-                operation.operation_id,
+            return self._transition_bound_operation(
+                operation,
                 OperationState.UNKNOWN,
                 detail="reconciliation replaced unresolved SENDING state",
             )
         if operation.state is OperationState.PLANNED:
-            # A crash between bind and SENDING proves that this coordinator did
-            # not call mutation.  A repeated invocation remains reconcile-only.
-            return self._ledger.transition_operation(
-                operation.operation_id,
+            # A crash between bind and SENDING proves that no mutation was sent.
+            return self._transition_bound_operation(
+                operation,
                 OperationState.PRE_SEND_FAILED,
-                detail="operation binding existed without a durable send claim",
+                detail="mutation request proven unsent: binding has no durable send claim",
             )
         return operation
 
     def _mark_unknown(self, operation: OperationRecord, detail: str) -> OperationRecord:
         current = self._ledger.get_operation(operation.operation_id)
         if current.state is OperationState.SENDING:
-            return self._ledger.transition_operation(
-                current.operation_id,
+            return self._transition_bound_operation(
+                current,
                 OperationState.UNKNOWN,
                 detail=_bounded_diagnostic(detail, limit=MAX_DETAIL_LENGTH),
             )
@@ -682,34 +765,33 @@ class ApplyCoordinator:
     def _record_mutation_report(
         self,
         operation: OperationRecord,
-        report: _MutationReport,
+        report: BridgeVegetationApplyResponse,
     ) -> ApplyResult:
-        if report.state is BridgeResponseState.REJECTED:
-            rejected = self._ledger.transition_operation(
-                operation.operation_id,
+        detail = _response_detail(report)
+        if report.state == "REJECTED":
+            rejected = self._transition_bound_operation(
+                operation,
                 OperationState.PRE_SEND_FAILED,
-                expected_state=OperationState.SENDING,
-                detail=report.detail,
+                detail=f"Workbench rejected before editor action: {detail}",
             )
             return _failed_result(
                 rejected,
                 code=report.error_code,
-                message=report.detail or "Workbench rejected the request before mutation",
+                message=f"Workbench rejected before editor action ({report.error_code})",
             )
 
         state = {
-            BridgeResponseState.COMPLETE: OperationState.APPLIED,
-            BridgeResponseState.PARTIAL: OperationState.PARTIAL,
-            BridgeResponseState.CHANGED: OperationState.ENTITY_CONFLICT,
-            BridgeResponseState.ROLLBACK_VERIFIED: OperationState.ROLLBACK_VERIFIED,
-            BridgeResponseState.ROLLBACK_FAILED: OperationState.ROLLBACK_FAILED,
-            BridgeResponseState.UNKNOWN: OperationState.UNKNOWN,
+            "COMPLETE": OperationState.APPLIED,
+            "PARTIAL": OperationState.PARTIAL,
+            "CHANGED": OperationState.ENTITY_CONFLICT,
+            "ROLLBACK_VERIFIED": OperationState.ROLLBACK_VERIFIED,
+            "ROLLBACK_FAILED": OperationState.ROLLBACK_FAILED,
+            "UNKNOWN": OperationState.UNKNOWN,
         }[report.state]
-        updated = self._ledger.transition_operation(
-            operation.operation_id,
+        updated = self._transition_bound_operation(
+            operation,
             state,
-            expected_state=OperationState.SENDING,
-            detail=report.detail,
+            detail=detail,
         )
         if updated.state is OperationState.APPLIED:
             return ApplyResult(
@@ -718,6 +800,7 @@ class ApplyCoordinator:
                 state=updated.state,
                 created_count=report.created_count,
                 reconciled=False,
+                matched_count=report.matching_count,
             )
         code = {
             OperationState.PARTIAL: CoordinatorErrorCode.PARTIAL_OPERATION,
@@ -729,10 +812,11 @@ class ApplyCoordinator:
         return _failed_result(
             updated,
             code=code,
-            message=report.detail or f"Workbench reported {updated.state.value}",
+            message=f"{report.error_code}: Workbench reported {updated.state.value}",
             created_count=(
                 0 if updated.state is OperationState.ROLLBACK_VERIFIED else report.created_count
             ),
+            matched_count=report.matching_count,
         )
 
     def _record_reconciliation_report(
@@ -755,19 +839,19 @@ class ApplyCoordinator:
     ) -> ApplyResult:
         current = operation
         if current.state in {OperationState.SENDING, OperationState.UNKNOWN}:
-            current = self._ledger.transition_operation(
-                current.operation_id, OperationState.APPLIED, detail=report.detail
+            current = self._transition_bound_operation(
+                current, OperationState.APPLIED, detail=report.detail
             )
         elif current.state is OperationState.ROLLBACK_FAILED:
-            current = self._ledger.transition_operation(
-                current.operation_id, OperationState.UNKNOWN, detail=report.detail
+            current = self._transition_bound_operation(
+                current, OperationState.UNKNOWN, detail=report.detail
             )
-            current = self._ledger.transition_operation(
-                current.operation_id, OperationState.APPLIED, detail=report.detail
+            current = self._transition_bound_operation(
+                current, OperationState.APPLIED, detail=report.detail
             )
         elif current.state is OperationState.PARTIAL:
-            current = self._ledger.transition_operation(
-                current.operation_id, OperationState.ENTITY_CONFLICT, detail=report.detail
+            current = self._transition_bound_operation(
+                current, OperationState.ENTITY_CONFLICT, detail=report.detail
             )
 
         if current.state is OperationState.APPLIED:
@@ -775,18 +859,16 @@ class ApplyCoordinator:
                 plan_id=current.plan_id,
                 operation_id=current.operation_id,
                 state=current.state,
-                created_count=report.matched_count,
+                created_count=0,
                 reconciled=True,
                 classification=report.classification,
+                matched_count=report.matched_count,
             )
         return _failed_result(
             current,
             code=CoordinatorErrorCode.ENTITY_CONFLICT,
-            message=(
-                report.detail
-                or "a complete batch exists but contradicts the durable operation history"
-            ),
-            created_count=report.matched_count,
+            message="a complete batch exists but contradicts the durable operation history",
+            matched_count=report.matched_count,
             reconciled=True,
             classification=report.classification,
         )
@@ -798,25 +880,25 @@ class ApplyCoordinator:
     ) -> ApplyResult:
         current = operation
         if current.state in {OperationState.SENDING, OperationState.UNKNOWN}:
-            current = self._ledger.transition_operation(
-                current.operation_id, OperationState.PARTIAL, detail=report.detail
+            current = self._transition_bound_operation(
+                current, OperationState.PARTIAL, detail=report.detail
             )
         elif current.state is OperationState.APPLIED:
-            current = self._ledger.transition_operation(
-                current.operation_id, OperationState.ENTITY_CONFLICT, detail=report.detail
+            current = self._transition_bound_operation(
+                current, OperationState.ENTITY_CONFLICT, detail=report.detail
             )
         elif current.state is OperationState.ROLLBACK_FAILED:
-            current = self._ledger.transition_operation(
-                current.operation_id, OperationState.UNKNOWN, detail=report.detail
+            current = self._transition_bound_operation(
+                current, OperationState.UNKNOWN, detail=report.detail
             )
-            current = self._ledger.transition_operation(
-                current.operation_id, OperationState.PARTIAL, detail=report.detail
+            current = self._transition_bound_operation(
+                current, OperationState.PARTIAL, detail=report.detail
             )
         return _failed_result(
             current,
             code=CoordinatorErrorCode.PARTIAL_OPERATION,
-            message=report.detail or "only part of the deterministic entity batch exists",
-            created_count=report.matched_count,
+            message="only part of the deterministic entity batch exists",
+            matched_count=report.matched_count,
             reconciled=True,
             classification=report.classification,
         )
@@ -828,8 +910,8 @@ class ApplyCoordinator:
     ) -> ApplyResult:
         current = operation
         if current.state is OperationState.ROLLBACK_FAILED:
-            current = self._ledger.transition_operation(
-                current.operation_id, OperationState.UNKNOWN, detail=report.detail
+            current = self._transition_bound_operation(
+                current, OperationState.UNKNOWN, detail=report.detail
             )
         if current.state in {
             OperationState.SENDING,
@@ -837,16 +919,16 @@ class ApplyCoordinator:
             OperationState.APPLIED,
             OperationState.PARTIAL,
         }:
-            current = self._ledger.transition_operation(
-                current.operation_id,
+            current = self._transition_bound_operation(
+                current,
                 OperationState.ENTITY_CONFLICT,
                 detail=report.detail,
             )
         return _failed_result(
             current,
             code=CoordinatorErrorCode.ENTITY_CONFLICT,
-            message=report.detail or "deterministic entities exist with changed attributes",
-            created_count=report.matched_count,
+            message="deterministic entities exist with changed attributes",
+            matched_count=report.matched_count,
             reconciled=True,
             classification=report.classification,
         )
@@ -858,12 +940,12 @@ class ApplyCoordinator:
     ) -> ApplyResult:
         current = operation
         if current.state is OperationState.SENDING:
-            current = self._ledger.transition_operation(
-                current.operation_id, OperationState.UNKNOWN, detail=report.detail
+            current = self._transition_bound_operation(
+                current, OperationState.UNKNOWN, detail=report.detail
             )
         if current.state is OperationState.APPLIED:
-            current = self._ledger.transition_operation(
-                current.operation_id, OperationState.UNDONE, detail=report.detail
+            current = self._transition_bound_operation(
+                current, OperationState.UNDONE, detail=report.detail
             )
         if current.state is OperationState.UNKNOWN:
             code = CoordinatorErrorCode.UNKNOWN_OUTCOME
@@ -879,16 +961,16 @@ class ApplyCoordinator:
             message = "the batch is absent, but the failed rollback/action remains unproved"
         elif current.state is OperationState.PRE_SEND_FAILED:
             code = CoordinatorErrorCode.PRE_SEND_FAILED
-            message = report.detail or "no mutation was sent and no deterministic entities exist"
+            message = "no editor action was started and no entities were observed"
         elif current.state is OperationState.ROLLBACK_VERIFIED:
             code = CoordinatorErrorCode.MUTATION_ROLLED_BACK
-            message = report.detail or "rollback is verified; no deterministic entities exist"
+            message = "rollback is verified; no deterministic entities exist"
         elif current.state is OperationState.ENTITY_CONFLICT:
             code = CoordinatorErrorCode.ENTITY_CONFLICT
-            message = report.detail or "prior entity conflict cannot be cleared automatically"
+            message = "prior entity conflict cannot be cleared automatically"
         else:
             code = CoordinatorErrorCode.UNDONE
-            message = report.detail or "the applied batch is absent and is treated as undone"
+            message = "the applied batch is absent and is treated as undone"
         return _failed_result(
             current,
             code=code,
@@ -901,9 +983,10 @@ class ApplyCoordinator:
 def _bounded_diagnostic(message: str, *, limit: int) -> str:
     """Keep untrusted diagnostics from preventing a durable safety transition."""
 
+    message = message.encode("utf-8", errors="backslashreplace").decode("utf-8")
     if len(message) <= limit:
         return message
-    digest = hashlib.sha256(message.encode("utf-8", errors="replace")).hexdigest()
+    digest = hashlib.sha256(message.encode("utf-8")).hexdigest()
     suffix = f" [truncated sha256={digest}]"
     return message[: limit - len(suffix)] + suffix
 
@@ -957,7 +1040,19 @@ def _trusted_plan_from_record(  # noqa: PLR0912, PLR0915 - explicit schema check
         raise ValueError("catalog.hash must be 64 lowercase hexadecimal characters")
 
     context = _mapping(root.get("context"), field="context")
-    world_path = _text(context.get("worldPath"), field="context.worldPath", maximum=512)
+    world_path = _text(
+        context.get("worldPath"), field="context.worldPath", maximum=MAX_WORLD_RESOURCE_LENGTH
+    )
+    world_absolute_path = _text(
+        context.get("worldAbsolutePath"),
+        field="context.worldAbsolutePath",
+        maximum=MAX_WORLD_ABSOLUTE_PATH_LENGTH,
+    )
+    target_scope_digest = _text(
+        context.get("targetScopeDigest"), field="context.targetScopeDigest", maximum=64
+    )
+    if _HASH_RE.fullmatch(target_scope_digest) is None:
+        raise ValueError("context.targetScopeDigest must be 64 lowercase hexadecimal characters")
     subscene = _integer(context.get("currentSubscene"), field="context.currentSubscene", minimum=0)
     current_layer_id = _integer(
         context.get("currentLayerId"), field="context.currentLayerId", minimum=0
@@ -1145,6 +1240,8 @@ def _trusted_plan_from_record(  # noqa: PLR0912, PLR0915 - explicit schema check
         plan_id=record.plan_id,
         catalog_hash=catalog_hash,
         world_path=world_path,
+        world_absolute_path=world_absolute_path,
+        target_scope_digest=target_scope_digest,
         bridge_build_id=bridge_build_id,
         subscene=subscene,
         current_layer_id=current_layer_id,
@@ -1153,7 +1250,7 @@ def _trusted_plan_from_record(  # noqa: PLR0912, PLR0915 - explicit schema check
         shape_name=shape_name,
         shape_class=shape_class,
         shape_hash=shape_hash,
-        shape_points_world=shape_points_world,
+        shape_points_world=stored_polygon.points_world,
         min_spacing_m=min_spacing_m,
         max_slope_deg=max_slope_deg,
         scale_min=scale_min,
@@ -1163,108 +1260,7 @@ def _trusted_plan_from_record(  # noqa: PLR0912, PLR0915 - explicit schema check
     )
 
 
-def _parse_mutation_report(  # noqa: PLR0913 - identity fields stay explicit
-    value: JsonValue,
-    *,
-    plan_id: str,
-    operation_id: str,
-    expected_count: int,
-    expected_bridge_build_id: str,
-    expected_catalog_hash: str,
-) -> _MutationReport:
-    report = _parse_unified_report(
-        value,
-        mode="create",
-        plan_id=plan_id,
-        operation_id=operation_id,
-        expected_count=expected_count,
-        expected_bridge_build_id=expected_bridge_build_id,
-        expected_catalog_hash=expected_catalog_hash,
-    )
-    if report.state is BridgeResponseState.NONE:
-        raise BridgeProtocolError("create response must not report NONE")
-    if report.state is BridgeResponseState.COMPLETE:
-        if report.status != "ok" or report.matching_count != expected_count:
-            raise BridgeProtocolError("COMPLETE create must prove the full matching batch")
-        if report.created_count not in {0, expected_count}:
-            raise BridgeProtocolError(
-                "COMPLETE create createdCount must be zero or immutable plan count"
-            )
-    elif report.status != "error":
-        raise BridgeProtocolError("non-COMPLETE create state must have status='error'")
-    if report.state is BridgeResponseState.PARTIAL and not (
-        0 < report.matching_count < expected_count
-    ):
-        raise BridgeProtocolError("PARTIAL create must match some but not all entities")
-    if report.state is BridgeResponseState.REJECTED and (
-        report.matching_count != 0 or report.created_count != 0 or report.entity_names
-    ):
-        raise BridgeProtocolError("REJECTED create must prove that no entity was affected")
-    if report.rollback_verified != (report.state is BridgeResponseState.ROLLBACK_VERIFIED):
-        raise BridgeProtocolError("rollbackVerified is inconsistent with create state")
-    if report.state is BridgeResponseState.ROLLBACK_VERIFIED and report.matching_count != 0:
-        raise BridgeProtocolError("ROLLBACK_VERIFIED must prove zero remaining matching entities")
-    return _MutationReport(
-        state=report.state,
-        error_code=report.error_code,
-        created_count=report.created_count,
-        detail=report.detail,
-    )
-
-
-def _parse_reconciliation_report(  # noqa: PLR0913 - identity fields stay explicit
-    value: JsonValue,
-    *,
-    plan_id: str,
-    operation_id: str,
-    expected_count: int,
-    expected_bridge_build_id: str,
-    expected_catalog_hash: str,
-) -> _ReconciliationReport:
-    report = _parse_unified_report(
-        value,
-        mode="reconcile",
-        plan_id=plan_id,
-        operation_id=operation_id,
-        expected_count=expected_count,
-        expected_bridge_build_id=expected_bridge_build_id,
-        expected_catalog_hash=expected_catalog_hash,
-    )
-    if report.state not in {
-        BridgeResponseState.COMPLETE,
-        BridgeResponseState.PARTIAL,
-        BridgeResponseState.CHANGED,
-        BridgeResponseState.NONE,
-    }:
-        raise BridgeProtocolError("reconciliation response has a non-reconciliation state")
-    classification = ReconciliationClassification(report.state.value)
-    if classification in {
-        ReconciliationClassification.COMPLETE,
-        ReconciliationClassification.NONE,
-    }:
-        if report.status != "ok":
-            raise BridgeProtocolError("COMPLETE/NONE reconciliation must have status='ok'")
-    elif report.status != "error":
-        raise BridgeProtocolError("PARTIAL/CHANGED reconciliation must have status='error'")
-    if report.created_count != 0 or report.rollback_verified or report.entity_names:
-        raise BridgeProtocolError("read-only reconciliation reported mutation effects")
-    matched_count = report.matching_count
-    if classification is ReconciliationClassification.COMPLETE and matched_count != expected_count:
-        raise BridgeProtocolError("COMPLETE must match every planned entity")
-    if classification is ReconciliationClassification.PARTIAL and not (
-        0 < matched_count < expected_count
-    ):
-        raise BridgeProtocolError("PARTIAL must match some but not all planned entities")
-    if classification is ReconciliationClassification.NONE and matched_count != 0:
-        raise BridgeProtocolError("NONE must report matchingCount=0")
-    return _ReconciliationReport(
-        classification=classification,
-        matched_count=matched_count,
-        detail=report.detail,
-    )
-
-
-def _parse_unified_report(  # noqa: PLR0913 - explicit operation identity checks
+def _parse_bridge_response(  # noqa: PLR0913 - explicit operation identity checks
     value: JsonValue,
     *,
     mode: str,
@@ -1273,7 +1269,7 @@ def _parse_unified_report(  # noqa: PLR0913 - explicit operation identity checks
     expected_count: int,
     expected_bridge_build_id: str,
     expected_catalog_hash: str,
-) -> _UnifiedBridgeReport:
+) -> BridgeVegetationApplyResponse:
     try:
         report = BridgeVegetationApplyResponse.model_validate(value)
     except ValidationError as exc:
@@ -1293,25 +1289,17 @@ def _parse_unified_report(  # noqa: PLR0913 - explicit operation identity checks
         raise BridgeProtocolError("bridge response mode does not match request")
     if report.expected_count != expected_count:
         raise BridgeProtocolError("bridge expectedCount differs from immutable plan")
-    if report.matching_count > expected_count or report.created_count > expected_count:
-        raise BridgeProtocolError("bridge entity counts exceed immutable plan count")
-    entity_names = tuple(report.entity_names)
-    if len(entity_names) != report.created_count:
-        raise BridgeProtocolError("entityNames cardinality differs from createdCount")
-    expected_names = tuple(f"EnfusionMCP_{plan_id}_{index}" for index in range(expected_count))
-    if entity_names and entity_names != expected_names[: len(entity_names)]:
+    expected_names = [f"EnfusionMCP_{plan_id}_{index}" for index in range(report.created_count)]
+    if report.entity_names != expected_names:
         raise BridgeProtocolError("bridge entityNames do not match deterministic plan names")
-    return _UnifiedBridgeReport(
-        status=report.status,
-        error_code=report.error_code,
-        message=report.message,
-        state=BridgeResponseState(report.state),
-        expected_count=report.expected_count,
-        matching_count=report.matching_count,
-        created_count=report.created_count,
-        rollback_verified=report.rollback_verified,
-        entity_names=entity_names,
-    )
+    return report
+
+
+def _response_detail(report: BridgeVegetationApplyResponse) -> str:
+    message = report.message
+    if report.error_code:
+        message = f"{report.error_code}: {message}"
+    return _bounded_diagnostic(message, limit=MAX_DIAGNOSTIC_CHARS)
 
 
 def _mapping(value: object, *, field: str) -> Mapping[str, object]:
@@ -1371,6 +1359,7 @@ def _failed_result(  # noqa: PLR0913 - typed result fields are intentionally exp
     code: CoordinatorErrorCode | str,
     message: str,
     created_count: int = 0,
+    matched_count: int = 0,
     reconciled: bool = False,
     classification: ReconciliationClassification | None = None,
 ) -> ApplyResult:
@@ -1379,8 +1368,9 @@ def _failed_result(  # noqa: PLR0913 - typed result fields are intentionally exp
         operation_id=operation.operation_id,
         state=operation.state,
         created_count=created_count,
+        matched_count=matched_count,
         reconciled=reconciled,
         classification=classification,
         error_code=code,
-        message=message,
+        message=_bounded_diagnostic(message, limit=MAX_DIAGNOSTIC_CHARS),
     )

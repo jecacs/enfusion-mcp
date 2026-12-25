@@ -34,6 +34,14 @@ raw payload in `WorkbenchApiError`. Extra bytes after the second string are a
 protocol error. Invalid UTF-8, negative or oversized lengths, truncated prefixes
 or data, and a missing second string are protocol errors.
 
+On successful frames each JSON object must have unique decoded member names.
+This includes nested objects and escaped spellings of the same name. The same
+field in separate objects is allowed. Reject unpaired Unicode surrogates
+in keys and values, including escaped ones. Valid escaped pairs are accepted.
+A repeated key causes a decoding error with a fixed diagnostic.
+After mutation transmission this becomes
+`UNKNOWN_OUTCOME`. No protocol error is retried.
+
 The source describes `Error Code` but does not normatively identify a success
 literal. `Ok` is retained as an upstream compatibility assumption until a later
 permissioned live capture confirms it.
@@ -57,11 +65,18 @@ Failures identify one of:
 - `DECODING`: UTF-8, JSON, or response-schema interpretation.
 
 Read-only retries are disabled by default and are explicitly bounded to three
-attempts for selected connection/time errors. Mutation never retries. Any
-mutation failure after the first write boundary—including malformed response,
-invalid UTF-8/JSON, truncation, trailing data, socket loss, or timeout—becomes
-`UNKNOWN_OUTCOME`. The caller must persist/reconcile with the same idempotency
-key and must not send create again.
+attempts for selected connection/time errors. The transport never retries
+creation. Malformed responses, invalid UTF-8/JSON, truncation, trailing data,
+socket loss and timeouts after the first write boundary produce
+`UNKNOWN_OUTCOME`. Reconcile under the same plan and key.
+
+Explicit task cancellation propagates as `asyncio.CancelledError`, including
+during response teardown. Cancellation in the transport call after a durable
+claim makes the coordinator attempt to record `UNKNOWN`. If storage is
+unavailable or the caller is interrupted during the claim, `SENDING` can
+remain. Both states block further creates. A background transaction already
+persisting a confirmed result may finish before cancellation propagates.
+See [inspection and recovery](MULTI_AGENT.md#durable-operation-semantics).
 
 ## Limits
 

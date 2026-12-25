@@ -50,6 +50,14 @@ running because `flock` attaches to an inode.
 
 ## Durable operation semantics
 
+**If a reply is missing or contradictory, keep the original plan ID and
+UUID.** The current five tools have no dedicated inspection call.
+`vegetation_apply` with that key can still send a create for an unsent
+`PLANNED` binding or `PRE_SEND_FAILED`. If a reconciliation-only state
+cannot be independently confirmed in the original ledger, stop and preserve
+the evidence for operator review. Do not try another key or plan. The
+[proposed design inspection tool](DESIGN_MCP.md#proposed-tools) is future work.
+
 The map-independent revision changes package, executable, handler, and protocol
 identities. Resolve outstanding operations with the matching previous
 runtime/bridge before upgrading, then stop all cooperating clients and back up
@@ -58,26 +66,29 @@ plans keep their original identity and are not interchangeable with new plans;
 deleting state or choosing a fresh directory cannot resolve an old outcome.
 See [ENFORCE_BRIDGE.md](ENFORCE_BRIDGE.md#upgrading-an-existing-installation).
 
-When upgrading from schema 1, first stop **all old Python MCP processes** and
+When upgrading from schema 1 or 2, first stop **all old Python MCP processes** and
 back up the shared state directory while no process holds it open. Restart every
 client with this same code revision. The new process migrates the database
 transactionally; already-running old code cannot enforce the new endpoint
 guard. Do not mix old and new server revisions against the same ledger.
 
 Before the first mutation attempt, the operation is transactionally moved to
-`SENDING` with process ownership metadata. A transport failure proven to occur
-before any request byte is sent becomes `PRE_SEND_FAILED`; an explicit retry
-with the same key may make a new attempt, but the server never retries it
-automatically. A dead owner's `SENDING` state is recovered as `UNKNOWN`; a live
-other process is never assumed dead merely because it has not responded to an
-MCP client.
+`SENDING` with process ownership metadata. A dead owner's `SENDING` state
+is recovered as `UNKNOWN`. A missing client reply cannot establish that the
+sender has exited.
+
+`PRE_SEND_FAILED` covers both a proven unsent transport failure and an
+allowlisted handler rejection with zero effects. Their event details differ.
+An explicit same-key call can send create again after preflight. A
+contradictory rejection now leaves the operation unresolved. Inspect older
+records with the matching runtime before upgrading.
 
 The send claim checks TTL again atomically, including retries after a proven
 pre-send failure. Expiry during an awaited context preflight prevents sending.
 
-After the send boundary, any untrusted/incomplete outcome becomes `UNKNOWN`.
-The same key may call handler reconcile mode only. A second create request is
-forbidden. A different key is forbidden while the plan is bound/unknown/applied.
+When the operation is durably `UNKNOWN`, a same-key call can only reconcile.
+A second create request is forbidden. A different key conflicts with the
+existing binding.
 Full matching entities may confirm `APPLIED`; partial or changed entities become
 `PARTIAL`/`ENTITY_CONFLICT`; absence after a previously confirmed application
 becomes `UNDONE`, never silent reapplication.
@@ -90,11 +101,12 @@ unresolved records with no endpoint binding conservatively block every target
 until their history can be reconciled. Do not delete the ledger or switch state
 directories to bypass a block.
 
-No entities observed for an UNKNOWN operation leaves it UNKNOWN and keeps the
-endpoint blocked. The five-tool interface offers no force-reset operation.
-Resolving an outcome that cannot be proven by read-only reconciliation requires
-a separately reviewed operator workflow; absence is never used as permission
-to resend create.
+Observing no entities after `UNKNOWN` leaves the endpoint blocked. For
+local inspection and reviewed retirement, use the separate
+[maintenance procedure](MAINTENANCE.md). Schema 3 preserves the original
+history and records the disposition of a retired binding separately.
+Retirement releases only that binding's block and permanently forbids reusing
+it. Absence alone never proves that retirement is safe.
 
 Unresolved here includes `SENDING`, `UNKNOWN`, `PARTIAL`, `ROLLBACK_FAILED`,
 and `ENTITY_CONFLICT`. Absence alone does not turn a partial/failed rollback
@@ -110,6 +122,8 @@ uncertainty. `details.state_subject` makes this distinction explicit.
 ## Residual concurrency
 
 Manual Workbench edits and direct NET API callers do not take these locks.
-Therefore apply still revalidates world, subscene, layer/hierarchy lock, shape
-identity, terrain, and existing deterministic entities immediately before the
-single edit action.
+Python checks the selected Shape and active layer in a request preceding
+create. The v2 handler checks the actual world file, subscene, target layer
+and stable editor view. It verifies the active layer and the selected Shape
+again just before starting the action. Its behavior during real editor
+events and Undo still requires [live qualification](DEV_PLAN.md#v08).

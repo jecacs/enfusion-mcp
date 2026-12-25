@@ -36,8 +36,10 @@ Server startup validates these paths; complete the
 ```
 
 Do not use `--dangerously-skip-permissions`. Configure Claude's local permission
-policy so `vegetation_apply` remains user-approved. The exact permission UI and
-settings are client policy, not part of this server's security contract.
+policy so `vegetation_apply` requires user approval for the exact reviewed
+plan. `vegetation_plan` writes an immutable record to the local ledger.
+Follow the [first apply and recovery workflow](CLIENT_CONFIG_GENERIC.md#first-apply-and-recovery),
+including retaining the plan ID and UUID after the client disconnects.
 
 The path is pinned to the locally built executable; there is no `npx`/registry
 resolution and no model-vendor code inside the server.

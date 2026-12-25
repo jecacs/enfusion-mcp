@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import struct
 from collections.abc import Mapping
 from contextlib import suppress
@@ -31,6 +32,7 @@ MAX_READ_ATTEMPTS: Final = 3
 MAX_RETRY_DELAY_SECONDS: Final = 5.0
 MAX_TCP_PORT: Final = 65_535
 TEARDOWN_TIMEOUT_SECONDS: Final = 0.25
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 # The official Workbench NET API documentation explicitly describes this
 # built-in endpoint as having no response body.  Custom handlers in the safe
@@ -449,16 +451,6 @@ class NetApiClient:
                     raise
                 raise UnknownOutcomeError(error) from error
             raise
-        except asyncio.CancelledError as error:
-            if kind is CallKind.MUTATION and send_started:
-                cause = NetApiError(
-                    NetApiErrorCode.CONNECTION_LOST,
-                    "mutation task was cancelled after request transmission began",
-                    phase=phase,
-                    send_started=True,
-                )
-                raise UnknownOutcomeError(cause) from error
-            raise
         except (ConnectionError, OSError, RuntimeError) as error:
             transport_error = NetApiError(
                 NetApiErrorCode.CONNECTION_LOST,
@@ -485,10 +477,9 @@ class NetApiClient:
 
     async def _connect(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         try:
-            return await asyncio.wait_for(
-                asyncio.open_connection(self._host, self._port),
-                timeout=self._timeouts.connect_seconds,
-            )
+            # Keep cancellation in the caller task when I/O and cancellation complete together.
+            async with asyncio.timeout(self._timeouts.connect_seconds):
+                return await asyncio.open_connection(self._host, self._port)
         except TimeoutError as error:
             raise self._timeout_error(NetApiPhase.CONNECT, send_started=False) from error
         except ConnectionRefusedError as error:
@@ -508,10 +499,12 @@ class NetApiClient:
     async def _send(self, writer: asyncio.StreamWriter, request: bytes) -> None:
         try:
             writer.write(request)
-            await asyncio.wait_for(writer.drain(), timeout=self._timeouts.send_seconds)
+            async with asyncio.timeout(self._timeouts.send_seconds):
+                await writer.drain()
             if writer.can_write_eof():
                 writer.write_eof()
-                await asyncio.wait_for(writer.drain(), timeout=self._timeouts.send_seconds)
+                async with asyncio.timeout(self._timeouts.send_seconds):
+                    await writer.drain()
         except TimeoutError as error:
             raise self._timeout_error(NetApiPhase.SENDING, send_started=True) from error
         except (ConnectionError, OSError, RuntimeError) as error:
@@ -524,10 +517,8 @@ class NetApiClient:
 
     async def _receive(self, reader: asyncio.StreamReader) -> tuple[bytes, bytes]:
         try:
-            return await asyncio.wait_for(
-                _read_exact_response(reader),
-                timeout=self._timeouts.response_seconds,
-            )
+            async with asyncio.timeout(self._timeouts.response_seconds):
+                return await _read_exact_response(reader)
         except TimeoutError as error:
             raise self._timeout_error(NetApiPhase.RESPONSE, send_started=True) from error
         except _TruncatedFrameError as error:
@@ -556,14 +547,12 @@ class NetApiClient:
 
 
 async def _close_writer_safely(writer: asyncio.StreamWriter) -> None:
-    """Bounded best-effort teardown that never replaces a classified outcome."""
-    with suppress(BaseException):
+    """Bound teardown and ignore close failures while propagating task cancellation."""
+    with suppress(Exception):
         writer.close()
-    with suppress(BaseException):
-        await asyncio.wait_for(
-            writer.wait_closed(),
-            timeout=TEARDOWN_TIMEOUT_SECONDS,
-        )
+    with suppress(Exception):
+        async with asyncio.timeout(TEARDOWN_TIMEOUT_SECONDS):
+            await writer.wait_closed()
 
 
 class _TruncatedFrameError(Exception):
@@ -654,7 +643,11 @@ def _interpret_response(
             send_started=True,
         )
     try:
-        decoded = json.loads(payload, parse_constant=_reject_json_constant)
+        decoded = json.loads(
+            payload,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
     except (json.JSONDecodeError, ValueError) as error:
         raise NetApiError(
             NetApiErrorCode.PROTOCOL_ERROR,
@@ -665,11 +658,20 @@ def _interpret_response(
     if not _is_json_value(decoded):
         raise NetApiError(
             NetApiErrorCode.PROTOCOL_ERROR,
-            "Workbench payload is not a supported JSON value",
+            "Workbench JSON payload contains non-finite numbers or unpaired Unicode surrogates",
             phase=NetApiPhase.DECODING,
             send_started=True,
         )
     return cast(JsonValue, decoded)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+    result: dict[str, JsonValue] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
 
 
 def _reject_json_constant(value: str) -> None:
@@ -677,14 +679,19 @@ def _reject_json_constant(value: str) -> None:
 
 
 def _is_json_value(value: object) -> bool:
-    if value is None or isinstance(value, (bool, int, str)):
+    if value is None or isinstance(value, (bool, int)):
         return True
+    if isinstance(value, str):
+        return _SURROGATE.search(value) is None
     if isinstance(value, float):
         return math.isfinite(value)
     if isinstance(value, list):
         return all(_is_json_value(item) for item in value)
     if isinstance(value, dict):
-        return all(isinstance(key, str) and _is_json_value(item) for key, item in value.items())
+        return all(
+            isinstance(key, str) and _SURROGATE.search(key) is None and _is_json_value(item)
+            for key, item in value.items()
+        )
     return False
 
 

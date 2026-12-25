@@ -27,6 +27,7 @@ def config(tmp_path: Path) -> ServerConfig:
     project = drive_c / "project"
     state = tmp_path / ".state"
     project.mkdir(parents=True)
+    (project / "world.ent").touch()
     (prefix / "dosdevices").mkdir()
     (prefix / "dosdevices/c:").symlink_to(drive_c)
     return ServerConfig.from_env(
@@ -165,12 +166,31 @@ async def test_status_second_probe_failure_preserves_reachability(tmp_path: Path
     result = await service(client, tmp_path).workbench_status()
     assert result.ok is False
     assert result.reachable is True
+    assert result.workbench_running is True
+    assert result.workbench_scripts_compiled is True
+    assert result.world_editor_running is None
+    assert result.world_editor_scripts_compiled is None
     assert result.error is not None
     assert result.error.code == "PROTOCOL_ERROR"
     assert [call[0] for call in client.calls] == [
         "IsWorkbenchRunning",
         "IsWorldEditorRunning",
     ]
+
+
+@pytest.mark.asyncio
+async def test_status_distinguishes_running_failed_compile_and_missing_flags(
+    tmp_path: Path,
+) -> None:
+    client = FakeNetClient([{"IsRunning": True, "ScriptsCompiled": False}, {"IsRunning": True}])
+
+    result = await service(client, tmp_path).workbench_status()
+
+    assert result.ok and result.reachable
+    assert result.workbench_running is True and result.world_editor_running is True
+    assert result.workbench_scripts_compiled is False
+    assert result.world_editor_scripts_compiled is None
+    assert "Validate scripts" in result.message
 
 
 def test_unknown_error_retains_bounded_nested_workbench_payload_evidence() -> None:
@@ -185,6 +205,18 @@ def test_unknown_error_retains_bounded_nested_workbench_payload_evidence() -> No
     assert error.details["workbench_payload_bytes"] == 2048
     assert error.details["workbench_payload_truncated"] is True
     assert len(cast(str, error.details["workbench_payload_sha256"])) == 64
+
+
+@pytest.mark.asyncio
+async def test_context_error_omits_private_workbench_diagnostics(tmp_path: Path) -> None:
+    client = FakeNetClient([WorkbenchApiError(r"C:\private-project", "private-project payload")])
+
+    result = await service(client, tmp_path).world_context()
+
+    assert not result.ok and result.error is not None
+    assert result.error.code == "API_ERROR" and result.error.phase == "decoding"
+    assert result.error.details == {"send_started": True}
+    assert "private-project" not in result.model_dump_json()
 
 
 def test_oversized_direct_error_message_is_typed_and_bounded() -> None:

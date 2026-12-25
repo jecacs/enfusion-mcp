@@ -1,6 +1,6 @@
 """Pure deterministic vegetation planning.
 
-Algorithm contract (``enfusion-mcp-pcg32-poisson-v1``)
+Algorithm contract (``enfusion-mcp-pcg32-poisson-v2``)
 ================================================
 
 * PRNG is the reference PCG-XSH-RR 64/32 generator.  Seeding performs one
@@ -8,10 +8,11 @@ Algorithm contract (``enfusion-mcp-pcg32-poisson-v1``)
   discarded draw.  The default stream selector is 54.
 * Candidate generation consumes exactly two ``next_u32`` draws per bounding-box
   attempt: X first, then Z.  Coordinates use integer multiply-high mapping into
-  a lower-inclusive/upper-exclusive quantized bounding box, then make an
-  explicit IEEE-754 binary32 round trip before polygon/bounds checks.  Thus the
-  queried, echoed, hashed, and eventually applied X/Z coordinate is exactly the
-  value Enforce Script can represent.
+  a lower-inclusive/upper-exclusive quantized bounding box, then round to
+  IEEE-754 binary32.  Each ordered terrain X/Z echo must match its actual query
+  at binary32 precision, before micrometre quantization.  Measured heights,
+  normals, Shape vertices and bounds likewise round to finite, bounded binary32
+  before fixed-point conversion and geometry checks.
 * The whole in-polygon, in-terrain-bounds candidate pool (at most 1000 points)
   is passed to one terrain batch callback.  No per-point callback is possible.
   Its target size is ``max(64, count * 10)`` capped at 1000, and bounding-box
@@ -29,16 +30,21 @@ Algorithm contract (``enfusion-mcp-pcg32-poisson-v1``)
 * Slope is ``degrees(atan2(hypot(normalX, normalZ), normalY))``, quantized to a
   microdegree before comparison.  Normal components are first quantized to
   1e-9; the vector must be finite, non-zero, and within one percent of unit
-  length.
+  length.  The binary32 cosine check also uses the normalized wire components.
 * Positive weights are quantized to 1e-9 and divided by their integer GCD.
   Every entry receives one ticket; the remainder of the complete ``2**32``
   ticket space is distributed proportionally by largest remainder, with input
   order as the tie-breaker.  Prefab choice consumes one raw uint32 ticket.
+  Scale limits are the first and last positive whole parts per million in the
+  user's closed decimal interval.  Binary32 conversion is monotonic, so each
+  eligible scale also lies within the interval decoded at Enforce precision.
   Yaw and scale use integer multiply-high mapping; their upper endpoints are
-  excluded unless the configured scale range is a single fixed value.
+  excluded unless the effective scale range is a single fixed value.
 * Canonical immutable plans contain integer fixed-point values: world/terrain
   coordinates in micrometres, angles in microdegrees, and scale in parts per
-  million.  JSON uses the ledger's UTF-8/sorted-key/compact serialization.
+  million.  Decimal conversion uses a private context and rounds half-even
+  except for the inward scale limits.  JSON uses the ledger's UTF-8/sorted-key/
+  compact serialization.
   ``createdAt`` and ``expiresAt`` are metadata on :class:`VegetationPlan`, never
   members of the hashed document.
 * Entity names are derived after hashing as ``EnfusionMCP_<full plan id>_<index>`` and
@@ -57,14 +63,18 @@ import struct
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Context, Decimal, localcontext
 from functools import reduce
 from math import gcd
 from typing import Final, cast
 
 from pydantic import ValidationError
 
-from enfusion_mcp.bridge_models import BRIDGE_BUILD_ID, BRIDGE_PROTOCOL_VERSION
+from enfusion_mcp.bridge_models import (
+    BRIDGE_BUILD_ID,
+    BRIDGE_PROTOCOL_VERSION,
+    MAX_WORLD_ABSOLUTE_PATH_LENGTH,
+)
 from enfusion_mcp.catalog import VegetationCatalog
 from enfusion_mcp.ledger import canonical_plan_json, plan_digest
 from enfusion_mcp.models import (
@@ -75,10 +85,10 @@ from enfusion_mcp.models import (
     VegetationPlanInput,
     VegetationPlanOutput,
 )
-from enfusion_mcp.path_types import PathValidationError, ResourceName
+from enfusion_mcp.path_types import PathValidationError, ResourceName, WinePath
 
-ALGORITHM_VERSION: Final = "enfusion-mcp-pcg32-poisson-v1"
-PLAN_SCHEMA_VERSION: Final = 1
+ALGORITHM_VERSION: Final = "enfusion-mcp-pcg32-poisson-v2"
+PLAN_SCHEMA_VERSION: Final = 2
 PCG32_MULTIPLIER: Final = 6_364_136_223_846_793_005
 PCG32_DEFAULT_STREAM: Final = 54
 UINT32_RANGE: Final = 1 << 32
@@ -109,6 +119,10 @@ MAX_PLACEMENTS: Final = 100
 SHA256_HEX_LENGTH: Final = 64
 MAX_ENFORCE_YAW_DEG: Final = 359.999969482421875
 ENFORCE_DEG_TO_RAD: Final = 0.017453292519943295
+
+_DECIMAL_CONTEXT: Final = Context(
+    prec=28, rounding=ROUND_HALF_EVEN, Emin=-999999, Emax=999999, clamp=0, flags=[], traps=[]
+)
 
 _STAT_KEYS: Final = (
     "candidate_attempts",
@@ -146,13 +160,32 @@ class CatalogValidationError(PlannerError):
     """The requested palette is not an exact subset of the catalog."""
 
 
-class NoValidPlacementsError(PlannerError):
-    """A non-applyable underfilled result retaining every rejection counter."""
+class NoTerrainCandidatesError(PlannerError):
+    """Bounded generation ended before there were any points to sample."""
 
     def __init__(self, rejection_stats: dict[str, int]) -> None:
         super().__init__(
+            "NO_TERRAIN_CANDIDATES",
+            f"Candidate generation exhausted its {MAX_CANDIDATE_ATTEMPTS:,}-attempt budget "
+            "without a point inside both the Shape and terrain bounds.",
+        )
+        self.rejection_stats = tuple(rejection_stats.items())
+
+
+class NoValidPlacementsError(PlannerError):
+    """A non-applyable underfilled result retaining every rejection counter."""
+
+    def __init__(
+        self, rejection_stats: dict[str, int], *, sampled_count: int | None = None
+    ) -> None:
+        reason = "Terrain filtering produced no valid vegetation placement"
+        if sampled_count == rejection_stats.get("no_terrain", 0):
+            reason = "No terrain was found at any sampled candidate"
+        elif sampled_count == rejection_stats.get("slope_exceeded", 0):
+            reason = "Terrain slope exceeded the allowed limit at every sampled candidate"
+        super().__init__(
             "NO_VALID_PLACEMENTS",
-            "Terrain filtering produced no valid vegetation placement; no plan was stored.",
+            f"{reason}. No plan was stored.",
         )
         self.rejection_stats = tuple(rejection_stats.items())
 
@@ -207,7 +240,7 @@ def _validate_uint(value: int, *, bits: int, field_name: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class TerrainBounds:
-    """Finite full 3D terrain bounds reported by ``EnfusionMCP_GetContext``."""
+    """Finite binary32 terrain bounds reported by ``EnfusionMCP_GetContext``."""
 
     min_x: float
     min_y: float
@@ -217,16 +250,13 @@ class TerrainBounds:
     max_z: float
 
     def __post_init__(self) -> None:
-        values = (
-            self.min_x,
-            self.min_y,
-            self.min_z,
-            self.max_x,
-            self.max_y,
-            self.max_z,
-        )
-        for index, value in enumerate(values):
-            _finite_number(value, field_name=f"terrain_bounds[{index}]", coordinate=True)
+        for field_name in ("min_x", "min_y", "min_z", "max_x", "max_y", "max_z"):
+            normalized = _float32(
+                getattr(self, field_name),
+                field_name=f"terrain_bounds.{field_name}",
+                coordinate=True,
+            )
+            object.__setattr__(self, field_name, normalized)
         if self.min_x >= self.max_x or self.min_z >= self.max_z or self.min_y > self.max_y:
             raise PlannerError("INVALID_TERRAIN_BOUNDS", "terrain bounds must be ordered")
 
@@ -236,6 +266,8 @@ class PlanningContext:
     """Read-only WorldEditor context required by the vegetation planner."""
 
     world_path: str
+    world_absolute_path: str = field(repr=False)
+    target_scope_digest: str
     mode: str
     current_subscene: int
     current_layer_id: int
@@ -329,8 +361,8 @@ class ValidatedPolygon:
 
     def contains(self, x: float, z: float) -> bool:
         point = _Point2Units(
-            _quantize(x, COORDINATE_SCALE, field_name="point.x", coordinate=True),
-            _quantize(z, COORDINATE_SCALE, field_name="point.z", coordinate=True),
+            _wire_units(x, COORDINATE_SCALE, field_name="point.x", coordinate=True),
+            _wire_units(z, COORDINATE_SCALE, field_name="point.z", coordinate=True),
         )
         polygon = tuple(_Point2Units(item.x, item.z) for item in self.points_units)
         return _point_in_polygon_units(point, polygon)
@@ -349,6 +381,8 @@ class PreparedVegetationPlan:
     """Validated deterministic candidate batch awaiting one terrain response."""
 
     world_path: str
+    world_absolute_path: str = field(repr=False)
+    target_scope_digest: str
     mode: str
     current_subscene: int
     current_layer_id: int
@@ -381,7 +415,7 @@ class VegetationPlan:
     """Final immutable plan, plus unhashed creation/expiry metadata."""
 
     plan_id: str
-    canonical_json: str
+    canonical_json: str = field(repr=False)
     placements: tuple[PlannedPlacement, ...]
     requested_count: int
     target_layer: TargetLayer
@@ -431,32 +465,20 @@ def validate_polygon(points_world: Sequence[Vec3]) -> ValidatedPolygon:
             )
         quantized.append(
             _Point3Units(
-                _quantize(
-                    _float32(
-                        point.x,
-                        field_name=f"polygon[{index}].x",
-                        coordinate=True,
-                    ),
+                _wire_units(
+                    point.x,
                     COORDINATE_SCALE,
                     field_name=f"polygon[{index}].x",
                     coordinate=True,
                 ),
-                _quantize(
-                    _float32(
-                        point.y,
-                        field_name=f"polygon[{index}].y",
-                        coordinate=True,
-                    ),
+                _wire_units(
+                    point.y,
                     COORDINATE_SCALE,
                     field_name=f"polygon[{index}].y",
                     coordinate=True,
                 ),
-                _quantize(
-                    _float32(
-                        point.z,
-                        field_name=f"polygon[{index}].z",
-                        coordinate=True,
-                    ),
+                _wire_units(
+                    point.z,
                     COORDINATE_SCALE,
                     field_name=f"polygon[{index}].z",
                     coordinate=True,
@@ -554,7 +576,7 @@ def validate_vegetation_input(
         field_name="min_spacing_m",
     )
     if min_spacing_units <= 0:
-        raise PlannerError("INVALID_SPACING", "min_spacing_m is below V1 precision")
+        raise PlannerError("INVALID_SPACING", "min_spacing_m is below fixed-point precision")
     max_slope_units = _wire_units(
         request.max_slope_deg,
         ANGLE_SCALE,
@@ -563,20 +585,25 @@ def validate_vegetation_input(
     if max_slope_units >= 90 * ANGLE_SCALE:
         raise PlannerError(
             "INVALID_SLOPE",
-            "max_slope_deg rounds to 90 degrees at V1 precision",
+            "max_slope_deg rounds to 90 degrees at Enforce precision",
         )
-    scale_min_units = _wire_units(
+    scale_min_units = _quantize(
         request.scale_min,
         SCALE_SCALE,
         field_name="scale_min",
+        rounding=ROUND_CEILING,
     )
-    scale_max_units = _wire_units(
+    scale_max_units = _quantize(
         request.scale_max,
         SCALE_SCALE,
         field_name="scale_max",
+        rounding=ROUND_FLOOR,
     )
-    if scale_min_units <= 0 or scale_max_units <= 0:
-        raise PlannerError("INVALID_SCALE", "scale range is below V1 precision")
+    if scale_min_units > scale_max_units:
+        raise PlannerError(
+            "INVALID_SCALE",
+            "scale_min and scale_max enclose no positive scale representable in whole ppm",
+        )
 
     return ValidatedVegetationInput(
         request=request,
@@ -654,13 +681,11 @@ def prepare_vegetation_plan(
             query_x,
             COORDINATE_SCALE,
             field_name="candidate.x",
-            coordinate=True,
         )
         z_units = _quantize(
             query_z,
             COORDINATE_SCALE,
             field_name="candidate.z",
-            coordinate=True,
         )
         point = _Point2Units(x_units, z_units)
         if not _point_in_polygon_units(point, polygon_2d):
@@ -676,10 +701,7 @@ def prepare_vegetation_plan(
         candidates.append(_PreparedCandidate(x_units, z_units, query_x, query_z))
 
     if not candidates:
-        raise PlannerError(
-            "NO_TERRAIN_CANDIDATES",
-            "bounded generation produced no candidate safe to terrain-sample",
-        )
+        raise NoTerrainCandidatesError(stats)
 
     terrain_queries = tuple(
         TerrainQuery(
@@ -690,6 +712,8 @@ def prepare_vegetation_plan(
     )
     return PreparedVegetationPlan(
         world_path=context.world_path,
+        world_absolute_path=context.world_absolute_path,
+        target_scope_digest=context.target_scope_digest,
         mode=context.mode,
         current_subscene=context.current_subscene,
         current_layer_id=context.current_layer_id,
@@ -790,23 +814,12 @@ def finalize_vegetation_plan(
         )
         scale_draw = rng.next_u32()
         scale_span = prepared.scale_max_units - prepared.scale_min_units
-        raw_scale_units = prepared.scale_min_units + (
-            (scale_span * scale_draw) // UINT32_RANGE if scale_span else 0
-        )
-        scale_units = _wire_units(
-            _from_units(raw_scale_units, SCALE_SCALE),
-            SCALE_SCALE,
-            field_name="scale",
-        )
-        scale_units = min(
-            prepared.scale_max_units,
-            max(prepared.scale_min_units, scale_units),
-        )
+        scale_units = prepared.scale_min_units + (scale_span * scale_draw) // UINT32_RANGE
         accepted_units.append((candidate, terrain_y_units, prefab, yaw_units, scale_units))
         stats["accepted"] += 1
 
     if not accepted_units:
-        raise NoValidPlacementsError(stats)
+        raise NoValidPlacementsError(stats, sampled_count=len(samples))
 
     immutable_placements = [
         {
@@ -845,6 +858,7 @@ def finalize_vegetation_plan(
             "currentLayerId": prepared.current_layer_id,
             "currentSubscene": prepared.current_subscene,
             "mode": prepared.mode,
+            "targetScopeDigest": prepared.target_scope_digest,
             "terrainBoundsUm": {
                 "maxX": prepared.terrain_bounds_units[3],
                 "maxY": prepared.terrain_bounds_units[4],
@@ -853,6 +867,7 @@ def finalize_vegetation_plan(
                 "minY": prepared.terrain_bounds_units[1],
                 "minZ": prepared.terrain_bounds_units[2],
             },
+            "worldAbsolutePath": prepared.world_absolute_path,
             "worldPath": prepared.world_path,
         },
         "palette": [
@@ -962,15 +977,18 @@ def underfilled_output(
         requested_count = 0
     if type(target_layer) is not str or target_layer not in {"MCP_Preview", "MCP_Vegetation"}:
         target_layer = None
+    stats = (
+        dict(error.rejection_stats)
+        if isinstance(error, (NoTerrainCandidatesError, NoValidPlacementsError))
+        else {}
+    )
     return VegetationPlanOutput(
         ok=False,
         algorithm_version=ALGORITHM_VERSION,
         requested_count=requested_count,
         target_layer=cast("TargetLayer | None", target_layer),
-        rejection_stats=(
-            dict(error.rejection_stats) if isinstance(error, NoValidPlacementsError) else {}
-        ),
-        warnings=["UNDERFILLED"] if isinstance(error, NoValidPlacementsError) else [],
+        rejection_stats=stats,
+        warnings=["UNDERFILLED"] if stats else [],
         error=ToolErrorInfo(code=error.code, message=str(error)[:2048]),
     )
 
@@ -994,6 +1012,7 @@ def _validate_context(  # noqa: PLR0912 - ordered fail-closed context contract
     except (PathValidationError, TypeError) as error:
         raise PlannerError("INVALID_WORLD", f"invalid world resource: {error}") from error
     _validated_text(context.world_path, field_name="world_path")
+    _validate_target_identity(context)
     if type(context.current_subscene) is not int:
         raise PlannerError("INVALID_SUBSCENE", "current_subscene must be an integer")
     if context.current_subscene < 0:
@@ -1031,17 +1050,40 @@ def _validate_context(  # noqa: PLR0912 - ordered fail-closed context contract
         )
 
 
-def _validated_text(value: str, *, field_name: str) -> str:
+def _validate_target_identity(context: PlanningContext) -> None:
+    digest = context.target_scope_digest
+    if (
+        type(digest) is not str
+        or len(digest) != SHA256_HEX_LENGTH
+        or any(character not in "0123456789abcdef" for character in digest)
+    ):
+        raise PlannerError(
+            "INVALID_TARGET_SCOPE_DIGEST", "target_scope_digest must be 64 lowercase hex characters"
+        )
+    path = _validated_text(
+        context.world_absolute_path,
+        field_name="world_absolute_path",
+        maximum=MAX_WORLD_ABSOLUTE_PATH_LENGTH,
+    )
+    try:
+        WinePath(path.replace("/", "\\") if "\\" not in path else path)
+    except PathValidationError as error:
+        raise PlannerError(
+            "INVALID_WORLD_PATH", "observed world path must be a Wine drive path"
+        ) from error
+
+
+def _validated_text(value: str, *, field_name: str, maximum: int = MAX_CONTEXT_TEXT_CHARS) -> str:
     if (
         type(value) is not str
         or not value
         or value.strip() != value
         or "\x00" in value
-        or len(value) > MAX_CONTEXT_TEXT_CHARS
+        or len(value) > maximum
     ):
         raise PlannerError(
             "INVALID_CONTEXT",
-            f"{field_name} must be 1..{MAX_CONTEXT_TEXT_CHARS} trimmed characters without NUL",
+            f"{field_name} must be 1..{maximum} trimmed characters without NUL",
         )
     try:
         value.encode("utf-8")
@@ -1069,7 +1111,7 @@ def _normalize_palette(
         if units <= 0:
             raise CatalogValidationError(
                 "INVALID_PALETTE_WEIGHT",
-                f"palette[{index}] weight is below V1 precision",
+                f"palette[{index}] weight is below fixed-point precision",
             )
         prefabs.append(item.prefab)
         raw_units.append(units)
@@ -1118,7 +1160,6 @@ def _quantized_terrain_bounds(bounds: TerrainBounds) -> tuple[int, int, int, int
             value,
             COORDINATE_SCALE,
             field_name=f"terrain_bounds[{index}]",
-            coordinate=True,
         )
         for index, value in enumerate(values)
     ]
@@ -1133,89 +1174,63 @@ def _quantized_terrain_bounds(bounds: TerrainBounds) -> tuple[int, int, int, int
     if quantized[0] >= quantized[3] or quantized[2] >= quantized[5]:
         raise PlannerError(
             "INVALID_TERRAIN_BOUNDS",
-            "terrain X/Z extent collapses at V1 coordinate precision",
+            "terrain X/Z extent collapses at fixed-point coordinate precision",
         )
     return quantized
 
 
-def _validated_terrain_sample(  # noqa: PLR0911, PLR0912 - explicit rejection precedence
+def _validated_terrain_sample(  # noqa: PLR0911 - explicit rejection precedence
     candidate: _PreparedCandidate,
     sample: TerrainSample,
     bounds: tuple[int, int, int, int, int, int],
     max_slope_units: int,
     stats: dict[str, int],
 ) -> tuple[int, int] | None:
-    if type(sample) is not TerrainSample:
+    if type(sample) is not TerrainSample or type(sample.has_terrain) is not bool:
         stats["invalid_terrain_result"] += 1
         return None
+    measurements = (
+        ("terrain.y", sample.terrain_y),
+        ("terrain.normal_x", sample.normal_x),
+        ("terrain.normal_y", sample.normal_y),
+        ("terrain.normal_z", sample.normal_z),
+    )
     try:
-        requested_x = _quantize(
-            sample.requested_x,
-            COORDINATE_SCALE,
-            field_name="terrain.requested_x",
-            coordinate=True,
+        requested_x = _float32(
+            sample.requested_x, field_name="terrain.requested_x", coordinate=True
         )
-        requested_z = _quantize(
-            sample.requested_z,
-            COORDINATE_SCALE,
-            field_name="terrain.requested_z",
-            coordinate=True,
+        requested_z = _float32(
+            sample.requested_z, field_name="terrain.requested_z", coordinate=True
+        )
+        if (requested_x, requested_z) != (candidate.query_x, candidate.query_z):
+            stats["invalid_terrain_result"] += 1
+            return None
+        if not sample.has_terrain:
+            for name, value in measurements:
+                if value is not None:
+                    _float32(value, field_name=name, coordinate=True)
+            stats["no_terrain"] += 1
+            return None
+        terrain_y, wire_nx, wire_ny, wire_nz = (
+            _float32(value, field_name=name, coordinate=True) for name, value in measurements
         )
     except PlannerError:
         stats["invalid_terrain_result"] += 1
-        return None
-    if requested_x != candidate.x_units or requested_z != candidate.z_units:
-        stats["invalid_terrain_result"] += 1
-        return None
-    if not _is_strict_bool(sample.has_terrain):
-        stats["invalid_terrain_result"] += 1
-        return None
-    if not sample.has_terrain:
-        optional = (sample.terrain_y, sample.normal_x, sample.normal_y, sample.normal_z)
-        if any(value is not None and not _is_finite_number(value) for value in optional):
-            stats["invalid_terrain_result"] += 1
-        else:
-            stats["no_terrain"] += 1
         return None
 
-    terrain_y_raw = sample.terrain_y
-    normal_x_raw = sample.normal_x
-    normal_y_raw = sample.normal_y
-    normal_z_raw = sample.normal_z
-    numeric = (terrain_y_raw, normal_x_raw, normal_y_raw, normal_z_raw)
-    if any(value is None or not _is_finite_number(value) for value in numeric):
-        stats["invalid_terrain_result"] += 1
-        return None
-    assert terrain_y_raw is not None
-    assert normal_x_raw is not None
-    assert normal_y_raw is not None
-    assert normal_z_raw is not None
-    terrain_y = float(terrain_y_raw)
-    normal_x = float(normal_x_raw)
-    normal_y = float(normal_y_raw)
-    normal_z = float(normal_z_raw)
-    try:
-        terrain_y_units = _quantize(
-            terrain_y,
-            COORDINATE_SCALE,
-            field_name="terrain.y",
-            coordinate=True,
-        )
-    except PlannerError:
-        stats["invalid_terrain_result"] += 1
-        return None
+    terrain_y_units = _quantize(terrain_y, COORDINATE_SCALE, field_name="terrain.y")
     if not bounds[1] <= terrain_y_units <= bounds[4]:
         stats["terrain_y_out_of_bounds"] += 1
         return None
 
     normal_x = _from_units(
-        _quantize(normal_x, NORMAL_SCALE, field_name="terrain.normal_x"), NORMAL_SCALE
+        _quantize(wire_nx, NORMAL_SCALE, field_name="terrain.normal_x"), NORMAL_SCALE
     )
     normal_y = _from_units(
-        _quantize(normal_y, NORMAL_SCALE, field_name="terrain.normal_y"), NORMAL_SCALE
+        _quantize(wire_ny, NORMAL_SCALE, field_name="terrain.normal_y"), NORMAL_SCALE
     )
     normal_z = _from_units(
-        _quantize(normal_z, NORMAL_SCALE, field_name="terrain.normal_z"), NORMAL_SCALE
+        _quantize(wire_nz, NORMAL_SCALE, field_name="terrain.normal_z"), NORMAL_SCALE
     )
     normal_length = math.hypot(normal_x, normal_y, normal_z)
     if normal_length == 0 or abs(normal_length - 1.0) > NORMAL_LENGTH_TOLERANCE:
@@ -1227,36 +1242,22 @@ def _validated_terrain_sample(  # noqa: PLR0911, PLR0912 - explicit rejection pr
     if slope_units > max_slope_units:
         stats["slope_exceeded"] += 1
         return None
-    if _engine_slope_exceeded(normal_x, normal_y, normal_z, max_slope_units):
+    if _engine_slope_exceeded(wire_nx, wire_ny, wire_nz, max_slope_units):
         stats["slope_exceeded"] += 1
         return None
     return terrain_y_units, slope_units
 
 
-def _finite_number(value: object, *, field_name: str, coordinate: bool = False) -> float:
+def _finite_number(value: object, *, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise PlannerError("INVALID_NUMBER", f"{field_name} must be a number")
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError as error:
+        raise PlannerError("INVALID_NUMBER", f"{field_name} must be finite") from error
     if not math.isfinite(numeric):
         raise PlannerError("INVALID_NUMBER", f"{field_name} must be finite")
-    if coordinate and abs(numeric) > MAX_ABS_COORDINATE_M:
-        raise PlannerError(
-            "COORDINATE_OUT_OF_RANGE",
-            f"{field_name} exceeds {MAX_ABS_COORDINATE_M:g} metres",
-        )
     return numeric
-
-
-def _is_finite_number(value: object) -> bool:
-    return (
-        not isinstance(value, bool)
-        and isinstance(value, (int, float))
-        and math.isfinite(float(value))
-    )
-
-
-def _is_strict_bool(value: object) -> bool:
-    return type(value) is bool
 
 
 def _is_bounded_sequence(value: object) -> bool:
@@ -1268,23 +1269,21 @@ def _quantize(
     scale: int,
     *,
     field_name: str,
-    coordinate: bool = False,
+    rounding: str = ROUND_HALF_EVEN,
 ) -> int:
-    numeric = _finite_number(value, field_name=field_name, coordinate=coordinate)
-    try:
+    numeric = _finite_number(value, field_name=field_name)
+    with localcontext(_DECIMAL_CONTEXT):
         scaled = Decimal(str(numeric)) * scale
-        return int(scaled.to_integral_value(rounding=ROUND_HALF_EVEN))
-    except (InvalidOperation, OverflowError, ValueError) as error:
-        raise PlannerError("INVALID_NUMBER", f"{field_name} cannot be quantized") from error
+        return int(scaled.to_integral_value(rounding=rounding))
 
 
-def _wire_units(value: object, scale: int, *, field_name: str) -> int:
-    wire = _float32(value, field_name=field_name, coordinate=False)
+def _wire_units(value: object, scale: int, *, field_name: str, coordinate: bool = False) -> int:
+    wire = _float32(value, field_name=field_name, coordinate=coordinate)
     return _quantize(wire, scale, field_name=field_name)
 
 
 def _float32(value: object, *, field_name: str, coordinate: bool) -> float:
-    numeric = _finite_number(value, field_name=field_name, coordinate=coordinate)
+    numeric = _finite_number(value, field_name=field_name)
     try:
         wire_value: float = struct.unpack("<f", struct.pack("<f", numeric))[0]
     except (OverflowError, struct.error) as error:
@@ -1296,6 +1295,11 @@ def _float32(value: object, *, field_name: str, coordinate: bool) -> float:
         raise PlannerError(
             "COORDINATE_OUT_OF_RANGE",
             f"{field_name} cannot be represented as a finite Enforce float",
+        )
+    if coordinate and abs(wire_value) > MAX_ABS_COORDINATE_M:
+        raise PlannerError(
+            "COORDINATE_OUT_OF_RANGE",
+            f"{field_name} exceeds the Enforce coordinate bound of {MAX_ABS_COORDINATE_M:g}",
         )
     return wire_value
 
@@ -1436,16 +1440,13 @@ def _distance_squared(first: _Point2Units, second: _Point2Units) -> int:
 
 
 def _engine_slope_exceeded(
-    normal_x: float,
-    normal_y: float,
-    normal_z: float,
+    nx: float,
+    ny: float,
+    nz: float,
     max_slope_units: int,
 ) -> bool:
-    """Conservatively mirror the staged handler's binary32 cosine check."""
+    """Mirror the staged handler's binary32 cosine check on a wire normal."""
 
-    nx = _float32(normal_x, field_name="normal_x", coordinate=False)
-    ny = _float32(normal_y, field_name="normal_y", coordinate=False)
-    nz = _float32(normal_z, field_name="normal_z", coordinate=False)
     nx2 = _float32(nx * nx, field_name="normal_x_squared", coordinate=False)
     ny2 = _float32(ny * ny, field_name="normal_y_squared", coordinate=False)
     nz2 = _float32(nz * nz, field_name="normal_z_squared", coordinate=False)
@@ -1535,6 +1536,7 @@ __all__ = [
     "SCALE_SCALE",
     "TERRAIN_Y_EPSILON_UM",
     "CatalogValidationError",
+    "NoTerrainCandidatesError",
     "NoValidPlacementsError",
     "NormalizedPaletteItem",
     "PlannerError",
