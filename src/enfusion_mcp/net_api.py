@@ -32,6 +32,10 @@ MAX_READ_ATTEMPTS: Final = 3
 MAX_RETRY_DELAY_SECONDS: Final = 5.0
 MAX_TCP_PORT: Final = 65_535
 TEARDOWN_TIMEOUT_SECONDS: Final = 0.25
+MANUAL_START_GUIDANCE: Final = (
+    "If needed, start Arma Reforger Tools manually through Steam/Proton and open the intended "
+    "project. In Workbench, select Workbench > Options > Workbench settings > Enable net API."
+)
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 # The official Workbench NET API documentation explicitly describes this
@@ -485,8 +489,7 @@ class NetApiClient:
         except ConnectionRefusedError as error:
             raise NetApiError(
                 NetApiErrorCode.CONNECTION_REFUSED,
-                "Workbench NET API refused the loopback connection. Start Arma Reforger "
-                "Tools manually through Steam/Proton and enable its NET API.",
+                f"Workbench NET API refused the loopback connection. {MANUAL_START_GUIDANCE}",
                 phase=NetApiPhase.CONNECT,
             ) from error
         except OSError as error:

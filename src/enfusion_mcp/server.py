@@ -133,6 +133,9 @@ def _tool_validation_error(name: str, error: ValidationError) -> CallToolResult:
 class SafeMCPServer(MCPServer[None]):
     """MCPServer that publishes the same strict object boundary it enforces."""
 
+    _input_models: Mapping[str, type[StrictModel]] = _TOOL_INPUT_MODELS
+    _invalid_arguments = staticmethod(_tool_validation_error)
+
     async def call_tool(
         self,
         name: str,
@@ -141,7 +144,7 @@ class SafeMCPServer(MCPServer[None]):
     ) -> CallToolResult | InputRequiredResult:
         if type(arguments) is not dict:
             raise MCPError(INVALID_PARAMS, "tools/call arguments must be an object")
-        model = _TOOL_INPUT_MODELS.get(name)
+        model = self._input_models.get(name)
         if model is None:
             raise MCPError(INVALID_PARAMS, "Unknown tool")
         if model is VegetationPlanInput:
@@ -149,7 +152,7 @@ class SafeMCPServer(MCPServer[None]):
         try:
             model.model_validate(arguments)
         except ValidationError as error:
-            return _tool_validation_error(name, error)
+            return self._invalid_arguments(name, error)
         return await super().call_tool(name, arguments, context)
 
     async def list_tools(self) -> list[Tool]:

@@ -47,9 +47,11 @@ from .models import (
     WorldContextOutput,
 )
 from .net_api import (
+    MANUAL_START_GUIDANCE,
     JsonValue,
     NetApiClient,
     NetApiError,
+    NetApiErrorCode,
     NetApiPhase,
     UnknownOutcomeError,
     WorkbenchApiError,
@@ -74,10 +76,6 @@ from .planner import (
     validate_vegetation_input,
 )
 
-MANUAL_START_GUIDANCE = (
-    "Start Arma Reforger Tools manually through Steam/Proton, open the intended project, "
-    "and enable File > Options > General > Net API. The server never starts Workbench."
-)
 MAX_ERROR_PAYLOAD_CHARS = 1024
 MAX_ERROR_MESSAGE_CHARS = 2048
 LOCK_FAILED_MESSAGE = (
@@ -157,8 +155,6 @@ def _typed_net_error(
     message = str(error)
     if isinstance(error, WorkbenchApiError) and not include_workbench_diagnostics:
         message = "Workbench NET API returned an unsuccessful status."
-    if error.code.value == "CONNECTION_REFUSED":
-        message = f"{message} {MANUAL_START_GUIDANCE}"
     encoded_message = message.encode("utf-8")
     if len(message) > MAX_ERROR_MESSAGE_CHARS:
         details["message_bytes"] = len(encoded_message)
@@ -285,7 +281,9 @@ class SafeRuntimeService:
         except ValueError as error:
             error_info = _tool_error("INVALID_RESPONSE", str(error))
 
-        if not reachable or False in (workbench_running, editor_running):
+        if error_info is not None and error_info.code == NetApiErrorCode.CONNECTION_REFUSED:
+            message = "Could not read Workbench status."
+        elif not reachable or False in (workbench_running, editor_running):
             message = MANUAL_START_GUIDANCE
         elif error_info is not None:
             message = "Workbench returned an invalid or incomplete module status."

@@ -400,6 +400,50 @@ def test_broken_dosdevice_mapping_fails_closed(valid_environment: dict[str, str]
         ServerConfig.from_env(valid_environment)
 
 
+def test_unrelated_disconnected_drive_allows_config_and_world_validation(
+    valid_environment: dict[str, str],
+) -> None:
+    prefix = Path(valid_environment["ENFUSION_PROTON_PREFIX"])
+    (prefix / "dosdevices" / "d:").symlink_to(prefix / "offline-volume", target_is_directory=True)
+    (Path(valid_environment["ENFUSION_PROJECT_HOST_PATH"]) / "world.ent").touch()
+
+    config = ServerConfig.from_env(valid_environment)
+    assert config.project_engine_path == EnginePath(
+        valid_environment["ENFUSION_PROJECT_ENGINE_PATH"]
+    )
+    config.validate_observed_world_path(config.project_engine_path.value + r"\world.ent")
+
+    disconnected_path = "D" + config.project_engine_path.value[1:]
+    valid_environment["ENFUSION_PROJECT_ENGINE_PATH"] = disconnected_path
+    with pytest.raises(ConfigurationError, match="broken dosdevices mapping for Wine drive D:"):
+        ServerConfig.from_env(valid_environment)
+    with pytest.raises(PathValidationError, match=r"^observed world path could not be verified$"):
+        config.validate_observed_world_path(disconnected_path + r"\world.ent")
+
+
+def test_config_requires_requested_drive_when_an_alias_can_reach_the_project(
+    valid_environment: dict[str, str],
+) -> None:
+    config = ServerConfig.from_env(valid_environment)
+    (config.project_host_path.path / "world.ent").touch()
+    prefix = config.proton_prefix.path
+    dosdevices = prefix / "dosdevices"
+    (dosdevices / "z:").symlink_to(prefix / "drive_c", target_is_directory=True)
+    (dosdevices / "c:").unlink()
+    (dosdevices / "c:").symlink_to(prefix / "offline-volume", target_is_directory=True)
+
+    with pytest.raises(
+        ConfigurationError, match="broken dosdevices mapping for Wine drive C:"
+    ) as captured:
+        ServerConfig.from_env(valid_environment)
+    assert captured.value.field == "ENFUSION_PROJECT_ENGINE_PATH"
+
+    original_world = config.project_engine_path.value + r"\world.ent"
+    with pytest.raises(PathValidationError, match=r"^observed world path could not be verified$"):
+        config.validate_observed_world_path(original_world)
+    config.validate_observed_world_path("Z" + original_world[1:])
+
+
 @pytest.mark.parametrize("resource_prefix", ["$myaddon:", "{0123456789ABCDEF}"])
 def test_observed_world_accepts_both_resource_forms_and_exact_drive_aliases(
     valid_environment: dict[str, str],

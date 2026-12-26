@@ -7,7 +7,7 @@ individual editor operation, use the [local ledger](MAINTENANCE.md).
 
 ## Resume point
 
-**V01–V07 verified offline · D01 ready · V08 pending live qualification · 2026-12-25**
+**V01–V07 verified offline · D01 ready · V08 pending bridge qualification · 2026-12-26**
 
 The default build remains read-only. The Python server, bridge sources,
 tests and catalog builder are available in the repository. No production
@@ -18,6 +18,35 @@ experimental.
 Proton path mapping, shared SQLite state and sender identity across
 container restarts. The goal is a Docker-only installation for Linux users.
 No Docker implementation or published image is available yet.
+
+**Workbench preflight · 2026-12-26** · Based on `65bc1d1`, the native client
+started with an unrelated disconnected Proton drive and obtained both module
+statuses through STDIO. The [path guide](LINUX_PROTON.md#path-and-resource-checks)
+covers drive failures. All five [survey tools](SCENE_SURVEY.md#stock-reads)
+also completed through a separate STDIO session against stock Workbench.
+The default five vegetation tools are unchanged.
+
+**Selection evidence.** The [stock handler tests](NET_API_PROTOCOL.md#reading-workbench-without-the-bridge)
+compared the NET API with the operator's selection in the editor.
+Single and multiple prefab selections matched the editor counts. Each prefab
+returned a resource and a 12-value transform. The original transform was
+unchanged in the group. A selected Forest Generator returned only its own
+resource and transform. Selecting the parent `SplineShapeEntity` directly
+produced `Ok` with `{}` twice while the editor showed one selected object.
+Selecting both showed two objects in the editor. Both stock replies matched
+the generator-only result. For [M01](DEV_PLAN.md#stage-2-agent-assisted-level-design),
+test identical replies for different editor selections and keep the total
+unknown without independent evidence. Numeric positions still need a
+comparison with Object Properties.
+Use the module frame in `tests/test_net_api.py` for offline transport checks.
+The stock replies establish neither the active world file nor bridge readiness.
+
+**Scene bridge.** The tested Workbench build rejected `EvaluateScript` as
+an undefined function. No MCP profile calls it. The separate `--bridge`
+survey option exposes `scene_snapshot` for camera, hierarchy, polyline
+and spline inspection. Only the Python contract and Enforce source have
+offline evidence. Resume at the [scene qualification checklist](SCENE_SURVEY.md#qualification-checklist)
+after approval for a disposable copy. The handler is independent of V08.
 
 **Repository checks** · Consult [the security policy](../SECURITY.md) for
 the lockfile and repository checks. Keep the existing Linux matrix green.
@@ -56,6 +85,7 @@ remain a proposal for the stage after the first vegetation release.
 
 | Check | Result at the accepted revision |
 | --- | --- |
+| Local survey and preflight changes based on `65bc1d1` | On 2026-12-26, `.venv/bin/pytest -q` passed all 1,052 tests in the existing Python 3.11 environment and a clean Python 3.14 install from `uv.lock`. The latter also passed the [development checks](../README.md#development) including package validation |
 | [Linux CI for `268a297`](https://github.com/jecacs/enfusion-mcp/actions/runs/51794765379) | All 726 tests passed on each of Python 3.11, 3.12, 3.13 and 3.14. Ruff, mypy, lockfile, generated catalog and package checks passed |
 | Package verification | All 726 tests passed locally on CPython 3.11.16 with the installed wheel and tests extracted from the source distribution using existing locked dependencies |
 | Enforce contract | 58 tests inspected the staged source. Workbench compilation was outside the test environment |
@@ -95,11 +125,11 @@ primary task. Independent tasks may run concurrently under separate owners.
 | [V06](DEV_PLAN.md#v06) | DONE | — | 2026-12-25 · [Read-only generation and synthetic candidate tests](CATALOG.md). No real resources validated |
 | [V07](DEV_PLAN.md#v07) | DONE | — | 2026-12-25 · [Inventory and responsiveness](PERFORMANCE.md), [hosted Python matrix](#offline-evidence). Native timings await V10 |
 | [D01](DEV_PLAN.md#d01) | READY | — | Docker packaging without host Python. Begin with offline mount and state tests |
-| [V08](DEV_PLAN.md#v08) | BLOCKED | — | Requires a disposable target and approval for installation and live reads |
+| [V08](DEV_PLAN.md#v08) | BLOCKED | — | Stock module checks passed. Next, obtain a disposable target and approval to install and validate the three staged handlers |
 | [V09](DEV_PLAN.md#v09) | QUEUED | — | Real resources and planning |
 | [V10](DEV_PLAN.md#v10) | QUEUED | — | Controlled writes and Undo |
 | [V11](DEV_PLAN.md#v11) | QUEUED | — | Release and upgrade drill |
-| M01 | QUEUED | — | Survey and catalog |
+| M01 | QUEUED | — | Stock reads available separately. The scene bridge needs qualification. Site coverage and catalog queries remain open |
 | M02 | QUEUED | — | Site design and preview |
 | M03 | QUEUED | — | Objects and houses |
 | M04 | QUEUED | — | Revisions and layers |

@@ -1,8 +1,10 @@
 # Level design MCP interfaces
 
-**Proposal · 2026-12-25** · A separately enabled design profile is planned
+**Proposal · 2026-12-25** · The experimental [survey profile](SCENE_SURVEY.md)
+already provides bounded reads. Its stock observations do not constitute a
+verified site survey. A separately enabled design profile is planned
 for [stage 2](DEV_PLAN.md#stage-2-agent-assisted-level-design) after the
-vegetation release. The five tools in the [current alpha](../README.md#what-it-provides)
+vegetation release. The five tools in the [default profile](../README.md#what-it-provides)
 are `workbench_status`, `world_context`, `vegetation_catalog`, `vegetation_plan`
 and `vegetation_apply`. The names and payloads below are examples for the
 proposed profile. Apply eligibility depends on Workbench qualification for the
@@ -112,7 +114,7 @@ clients must pass back the identifiers returned by the server.
 
 | Case | Expected behavior |
 | --- | --- |
-| Client connects to the alpha | Only the five current tools appear. Do not send proposed operations to `vegetation_apply` |
+| Client connects to the default profile | Only the five vegetation tools appear. Do not send proposed operations to `vegetation_apply` |
 | Site extends beyond available survey data | Report the missing area. Block any dependent edit until its preconditions are observable |
 | A material can be previewed but its mask cannot be verified | Return the predicted mask and the unsupported check. The mixed plan cannot apply. A smaller plan requires a separate review |
 | Apply includes additional geometry, a prefab override or a new operation | Reject the input before editor I/O. Only a new plan can change the reviewed effects |

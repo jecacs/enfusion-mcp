@@ -1,8 +1,10 @@
 # Staged Enforce bridge
 
-The repository stages exactly three handlers under
+The vegetation profile stages exactly three handlers under
 `bridge/Scripts/WorkbenchGame/EnfusionMCP/`. They are source artifacts only and are
 not installed by any server tool or development command.
+The [scene survey handler](SCENE_SURVEY.md#scene-bridge-candidate) has a
+separate protocol and file location. It is outside this installation.
 
 - `EnfusionMCP_GetContext`: read-only world/subscene/layer/terrain/selection and
   polygon-compatible `PolylineShapeEntity` points transformed from local to

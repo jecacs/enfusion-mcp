@@ -254,6 +254,64 @@ def test_broken_and_non_symlink_dosdevices_mappings_are_rejected(tmp_path: Path)
         ProtonPathMapper(HostPath(os.fspath(prefix)))
 
 
+def test_project_mapper_rejects_duplicate_disconnected_drives(tmp_path: Path) -> None:
+    project = tmp_path / "drive_c" / "project"
+    project.mkdir(parents=True)
+    prefix = _make_prefix(tmp_path, {"C": project.parent})
+    for drive in ("d:", "D:"):
+        (prefix / "dosdevices" / drive).symlink_to(tmp_path / "offline-volume")
+
+    with pytest.raises(PathMappingError, match="duplicate dosdevices mapping for drive D:"):
+        ProtonPathMapper(HostPath(os.fspath(prefix)), HostPath(os.fspath(project)))
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        ("directory", "not a symlink"),
+        ("file", "is not a directory"),
+        ("loop", "broken dosdevices mapping"),
+    ],
+)
+def test_project_mapper_rejects_invalid_unrelated_drive(
+    tmp_path: Path, kind: str, reason: str
+) -> None:
+    project = tmp_path / "drive_c" / "project"
+    project.mkdir(parents=True)
+    prefix = _make_prefix(tmp_path, {"C": project.parent})
+    entry = prefix / "dosdevices" / "d:"
+    if kind == "directory":
+        entry.mkdir()
+    elif kind == "file":
+        target = tmp_path / "file"
+        target.touch()
+        entry.symlink_to(target)
+    else:
+        entry.symlink_to(entry.name)
+
+    with pytest.raises(PathMappingError, match=reason):
+        ProtonPathMapper(HostPath(os.fspath(prefix)), HostPath(os.fspath(project)))
+
+
+def test_project_mapper_rejects_inaccessible_unrelated_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "drive_c" / "project"
+    project.mkdir(parents=True)
+    prefix = _make_prefix(tmp_path, {"C": project.parent, "D": tmp_path / "other_volume"})
+    entry = prefix / "dosdevices" / "d:"
+    resolve = Path.resolve
+
+    def deny_drive_resolution(path: Path, strict: bool = False) -> Path:
+        if path == entry:
+            raise PermissionError("permission denied")
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", deny_drive_resolution)
+    with pytest.raises(PathMappingError, match=r"broken dosdevices mapping.*permission denied"):
+        ProtonPathMapper(HostPath(os.fspath(prefix)), HostPath(os.fspath(project)))
+
+
 def test_mapping_rejects_missing_dosdevices_and_unmapped_project(tmp_path: Path) -> None:
     empty_prefix = tmp_path / "empty-prefix"
     empty_prefix.mkdir()

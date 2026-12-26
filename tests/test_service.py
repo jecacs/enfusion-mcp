@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
@@ -68,7 +69,7 @@ class FakeNetClient:
         return outcome
 
 
-def service(client: FakeNetClient, tmp_path: Path) -> SafeRuntimeService:
+def service(client: FakeNetClient | NetApiClient, tmp_path: Path) -> SafeRuntimeService:
     server_config = config(tmp_path)
     ledger = Ledger(server_config.state_dir.path, allowed_root=tmp_path)
     lock_manager = TargetLockManager(server_config.state_dir.path, allowed_root=tmp_path)
@@ -132,22 +133,38 @@ def test_service_rejects_net_client_target_that_does_not_match_config(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_status_connection_refused_has_manual_guidance(tmp_path: Path) -> None:
-    client = FakeNetClient(
-        [
-            NetApiError(
-                NetApiErrorCode.CONNECTION_REFUSED,
-                "refused",
-                phase=NetApiPhase.CONNECT,
-            )
-        ]
-    )
+async def test_status_connection_refused_has_manual_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connections: list[tuple[str, int]] = []
+
+    async def refuse(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        connections.append((host, port))
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(asyncio, "open_connection", refuse)
+    client = NetApiClient("127.0.0.1", 5775)
     result = await service(client, tmp_path).workbench_status()
+
+    assert connections == [("127.0.0.1", 5775)]
     assert result.ok is False
     assert result.reachable is False
+    assert result.workbench_running is None
+    assert result.world_editor_running is None
     assert result.error is not None
     assert result.error.code == "CONNECTION_REFUSED"
-    assert "Steam/Proton" in result.error.message
+    assert result.error.phase == "connect"
+    assert result.error.retryable is True
+    assert result.error.unknown_outcome is False
+    assert result.error.details == {"send_started": False}
+    assert "manually through Steam/Proton" in result.error.message
+    assert "open the intended project" in result.error.message
+    menu_path = "Workbench > Options > Workbench settings > Enable net API"
+    assert menu_path in result.error.message
+    status_text = f"{result.message} {result.error.message}"
+    assert status_text.count("Steam/Proton") == 1
+    assert status_text.count(menu_path) == 1
+    assert "File > Options > General" not in status_text
 
 
 @pytest.mark.asyncio

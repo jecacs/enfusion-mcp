@@ -1,6 +1,9 @@
 # Architecture
 
-The alpha implements the [five vegetation tools](../README.md#what-it-provides).
+The default alpha implements the [five vegetation tools](../README.md#what-it-provides).
+The independent [survey profile](SCENE_SURVEY.md) reuses the strict MCP
+input boundary, configuration, Proton path checks and NET API client.
+It never opens the ledger or calls a vegetation handler.
 Production planning and creation are disabled. The
 [level design architecture](#proposed-level-design-architecture) below is a
 proposal for the next stage. It adds no callable tools to this build.
@@ -9,23 +12,21 @@ proposal for the next stage. It adds no callable tools to this build.
 
 The MCP client is untrusted input. MCP annotations are hints to a host, never an
 authorization mechanism. Every input is validated before any network
-connection. The Python server is the policy enforcement point. Workbench's NET
-API is a loopback transport without meaningful authentication; its client ID is
-diagnostic metadata, not a credential.
+connection. The Python server is the policy enforcement point. It connects
+over loopback. Workbench controls its own [listener](../SECURITY.md#operating-boundaries).
+The client ID provides no authentication.
 
 ```text
-MCP host(s) -> independent Python STDIO process(es)
-                       |       |
-                       |       +-> shared SQLite operation ledger
-                       |           + Linux Workbench-endpoint flock
-                       |
-                       +-> one TCP connection per request
-                           127.0.0.1:5775
-                                |
-                       manually started Workbench/Proton
-                                |
-                       narrow staged EnfusionMCP handlers
+MCP host -> vegetation STDIO process -> shared SQLite ledger and endpoint lock
+         |               |
+         |               +-> stock module checks or vegetation bridge
+         |
+         +-> survey STDIO process -> stock reads or optional scene bridge
 ```
+
+Both processes open one TCP connection per NET API request to the manually
+started Workbench instance at `127.0.0.1:5775`. A single `terrain_tile` call
+uses two connections to check the grid and then read the requested tile.
 
 ## Components
 
@@ -46,6 +47,11 @@ MCP host(s) -> independent Python STDIO process(es)
 - `coordinator` validates stored plans, claims sends and reconciles outcomes.
 - `server`: exactly five safe-profile MCP tools and structured results.
 - `bridge/`: staged Enforce handlers. These are never auto-installed.
+- `survey`, `stock_selection` and `stock_terrain` implement fixed stock reads
+  for the active Workbench session. The replies lack verified world identity.
+- `scene` and `survey_bridge/` implement the opt-in scene snapshot contract.
+  The handler is a separate, unqualified Enforce candidate. Its native
+  geometry stays outside the vegetation planner.
 
 ## Mutation state machine
 

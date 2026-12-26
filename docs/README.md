@@ -10,6 +10,8 @@ disabled and the Enforce bridge still needs live testing in Workbench.
 | --- | --- |
 | Configure the addon, world and shared state | [Environment variables](../README.md#2-configure-your-addon-and-world) and [Linux and Proton paths](LINUX_PROTON.md) |
 | Connect a client over STDIO | [Generic example](CLIENT_CONFIG_GENERIC.md), [Codex](CLIENT_CONFIG_CODEX.md), [Claude Code](CLIENT_CONFIG_CLAUDE.md) or [a local host](CLIENT_CONFIG_LOCAL_HOST.md) |
+| Read selection and terrain without installing addon scripts | [Survey profile](SCENE_SURVEY.md), [stock Workbench reads and their limits](NET_API_PROTOCOL.md#reading-workbench-without-the-bridge) |
+| Qualify camera, hierarchy and spline reads | [Separate scene bridge candidate](SCENE_SURVEY.md#scene-bridge-candidate) |
 | Try the experimental bridge on a disposable addon | [Installation and first checks](BRIDGE_INSTALLATION_PLAN.md) and [what remains unverified](ENFORCE_BRIDGE.md#evidence-level-and-known-risks) |
 
 ## Use and troubleshoot the server

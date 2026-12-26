@@ -23,9 +23,11 @@ state locally if an editor operation has an uncertain outcome. See
 
 ## Operating boundaries
 
-- Run the server and Workbench on a trusted Linux machine. The Workbench
-  NET API uses loopback and has no meaningful authentication. A client
-  identifier is diagnostic metadata.
+- Run the server and Workbench on a trusted Linux machine. The MCP server
+  connects to Workbench at `127.0.0.1:5775`. This setting does not restrict
+  where Workbench listens. A Proton session showed a listener on
+  `0.0.0.0:5775`. Keep access local and disable NET API when unused.
+  The client identifier is diagnostic metadata and provides no authentication.
 - Use matching Python and Enforce builds. Back up shared state before an
   upgrade and keep every cooperating client on the same local state directory.
 - Keep the default creation gate closed. A verified catalog and a qualified

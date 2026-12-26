@@ -18,6 +18,14 @@ model API key.
 
 ## What it provides
 
+The default `enfusion-mcp` command provides the vegetation tools below.
+For read-only exploration without addon scripts, run the separate
+[survey profile](docs/SCENE_SURVEY.md) with `.venv/bin/python -m enfusion_mcp.survey`.
+It reads loaded projects, available selection records, terrain dimensions,
+surface materials and height statistics for one tile. It cannot change the
+world. A separate experimental bridge for camera and spline reads still
+needs Workbench validation.
+
 | MCP tool | Purpose | Availability in the default build |
 | --- | --- | --- |
 | `vegetation_catalog` | List approved prefabs and check whether planning and creation are enabled | Local after server configuration. Returns an empty list |
@@ -26,11 +34,12 @@ model API key.
 | `vegetation_plan` | Generate repeatable placements from a seed, weighted palette, spacing, slope and scale limits | Requires a verified catalog. A successful plan writes only to the local SQLite ledger |
 | `vegetation_apply` | Apply a reviewed plan or check an uncertain result with its original key | Creation is disabled. A qualified write build can request up to 100 unsaved entities |
 
-The [Linux CI suite](https://github.com/jecacs/enfusion-mcp/actions/runs/51794765379)
-passed 726 tests on each of Python 3.11, 3.12, 3.13 and 3.14 at
-[`268a297`](https://github.com/jecacs/enfusion-mcp/commit/268a297aa49de4ecbaef0f352ec487961491d2c8).
-These tests use simulated editor responses and inspect the Enforce source.
-Live editor behavior, including Undo, remains [unverified](docs/ENFORCE_BRIDGE.md#evidence-level-and-known-risks).
+[Linux CI](https://github.com/jecacs/enfusion-mcp/actions/workflows/ci.yml)
+tests Python 3.11 through 3.14 with simulated editor responses and source
+checks for the staged Enforce handlers.
+A separate [live check with stock Tools](docs/NET_API_PROTOCOL.md#reading-workbench-without-the-bridge)
+confirmed module status and several terrain queries. The [custom bridge and
+Undo](docs/ENFORCE_BRIDGE.md#evidence-level-and-known-risks) still need qualification.
 
 ## Requirements
 
@@ -120,10 +129,19 @@ The default result includes these fields even when Workbench is closed.
 
 ### 4. Evaluate the editor integration
 
-Use a disposable copy of the addon. Follow the [bridge installation and
-validation guide](docs/BRIDGE_INSTALLATION_PLAN.md) before testing custom
-handlers. The installer does not copy files into your addon or launch the
-editor.
+To check the connection without installing scripts, open the project and
+World Editor manually. Select **Workbench → Options → Workbench settings →
+Enable net API** and call `workbench_status` with `{}`. This checks the
+modules, but leaves the identity of the open world unverified.
+
+For stock terrain reads, use the same environment with the
+[survey client settings](docs/SCENE_SURVEY.md#connect-a-client).
+Check selection coverage before interpreting the result. In a live test
+Workbench returned a generator but omitted its selected parent spline.
+
+For `world_context` and other custom handler tests, use a disposable copy of
+the addon. Follow the [bridge installation and validation guide](docs/BRIDGE_INSTALLATION_PLAN.md).
+The server never installs scripts or launches the editor.
 
 | Check | How to interpret it |
 | --- | --- |
@@ -151,10 +169,11 @@ The [workflow guide](docs/VEGETATION_MCP.md) details the recovery rules.
 
 ## Safety and current limitations
 
-The server exposes five fixed tools. It cannot run arbitrary scripts,
+Each profile exposes a fixed set of tools. Neither can run arbitrary scripts,
 forward arbitrary editor requests, create layers or save a world.
-The editor's loopback API has no meaningful authentication. Use a trusted
-local machine and review [safe mode](docs/SECURITY_SAFE_MODE.md). For
+The client uses loopback. Workbench can listen on additional interfaces,
+and its NET API does not authenticate callers.
+Use a trusted local machine and review [safe mode](docs/SECURITY_SAFE_MODE.md). For
 private reporting guidance and repository checks, see [SECURITY.md](SECURITY.md).
 
 Before upgrading, resolve outstanding operations with the matching runtime,
@@ -180,7 +199,7 @@ uv build --offline --no-build-isolation --python .venv/bin/python --out-dir "$ou
 ```
 
 The wheel contains the Python runtime and license notices. Use the source
-distribution or a checkout for the bridge, documentation and development tools.
+distribution or a checkout for the bridges, documentation and development tools.
 
 ## Documentation
 

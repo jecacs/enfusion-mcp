@@ -395,14 +395,17 @@ async def test_bodyless_policy_is_endpoint_specific() -> None:
             await client.call("EnfusionMCP_GetContext")
 
 
-async def test_each_request_uses_a_fresh_connection() -> None:
-    connection_count = 0
+async def test_module_status_reads_observed_frame_over_fresh_connections() -> None:
+    frame = (
+        b"\x02\x00\x00\x00Ok"  # Pascal status
+        b"\x29\x00\x00\x00"  # 41 UTF-8 payload bytes
+        b'{"IsRunning":true,"ScriptsCompiled":true}'
+    )
+    requests: list[dict[str, JsonValue]] = []
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        nonlocal connection_count
-        connection_count += 1
-        await read_request(reader)
-        writer.write(response_frame(payload=f'{{"connection":{connection_count}}}'))
+        requests.append(parse_request(await read_request(reader))[2])
+        writer.write(frame)
         await writer.drain()
 
     async with loopback_server(handler) as port:
@@ -410,9 +413,8 @@ async def test_each_request_uses_a_fresh_connection() -> None:
         first = await client.call("IsWorkbenchRunning")
         second = await client.call("IsWorldEditorRunning")
 
-    assert first == {"connection": 1}
-    assert second == {"connection": 2}
-    assert connection_count == 2
+    assert first == second == {"IsRunning": True, "ScriptsCompiled": True}
+    assert requests == [{"APIFunc": "IsWorkbenchRunning"}, {"APIFunc": "IsWorldEditorRunning"}]
 
 
 async def test_invalid_arguments_never_connect() -> None:
@@ -859,7 +861,7 @@ async def test_connection_refused_has_manual_start_guidance(
 
     monkeypatch.setattr(asyncio, "open_connection", refuse)
     client = NetApiClient("127.0.0.1", 1, timeouts=short_timeouts())
-    with pytest.raises(NetApiError, match="Start Arma Reforger Tools manually") as raised:
+    with pytest.raises(NetApiError, match="start Arma Reforger Tools manually") as raised:
         await client.call("IsWorkbenchRunning")
     assert raised.value.code is NetApiErrorCode.CONNECTION_REFUSED
     assert raised.value.phase is NetApiPhase.CONNECT

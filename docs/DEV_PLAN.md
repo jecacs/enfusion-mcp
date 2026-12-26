@@ -3,7 +3,10 @@
 **Next development task** · [D01 · Docker distribution](#d01) will let a
 Linux user start the MCP server without installing Python or uv on the host.
 The [handoff](HANDOFF.md#resume-point) tracks progress and dependencies.
-The first live editor trial remains a separate [V08](#v08) milestone.
+The [stock Workbench checks](NET_API_PROTOCOL.md#reading-workbench-without-the-bridge)
+leave custom bridge qualification as a separate [V08](#v08) milestone.
+The [survey profile](SCENE_SURVEY.md) is available independently. Its
+optional scene bridge has a separate [qualification checklist](SCENE_SURVEY.md#qualification-checklist).
 
 **Baseline** · 2026-12-24 · `main` at `12cb93c` · `0.1.0a0`
 
@@ -28,7 +31,7 @@ One approved application creates up to 100 unsaved entities in one editor
 action. The author can check an uncertain response from another client,
 undo the entire batch with one Ctrl+Z and decide when to save manually.
 
-Keep the five STDIO tools, one loopback endpoint and a shared local ledger.
+Keep the five vegetation STDIO tools, one loopback endpoint and a shared local ledger.
 Preserve the 30-minute immutable TTL, exact resource membership, bounded
 planning, one terrain batch, and endpoint-wide serialization. No automatic
 launch, install, save, layer creation, script evaluation or general NET API
@@ -332,6 +335,13 @@ do not grant permission to apply a plan.
 
 ### V08
 
+**Preliminary result · 2026-12-26** · The stock module calls worked through
+STDIO. A separate read-only client confirmed that stock Tools can also
+return project names, selection responses, terrain dimensions, surface
+resources and a height tile without installing addon scripts.
+See [observed replies and limits](NET_API_PROTOCOL.md#reading-workbench-without-the-bridge).
+Keep these observations separate from the bridge acceptance criteria below.
+
 **Qualify read-only integration before relying on any live plan.** Use the
 closed artifact. Resolve actual [NET API](https://community.bistudio.com/wikidata/external-data/arma-reforger/EnfusionScriptAPIPublic/Page_NetApi.html)
 behavior with a reviewed local probe using fixed calls outside the public MCP
@@ -461,6 +471,19 @@ P2 means after the vegetation release.
 
 After M02, prototype sculpt, paint and native generators independently of
 object placement. Keep one owner for shared schema and coordinator changes.
+
+For M01, build on the [stock survey reads](SCENE_SURVEY.md#stock-reads).
+The stock profile preserves unknown coverage even when entries are present.
+The staged `scene_snapshot` reads the editor selection directly. Qualify
+its selection count, camera, selected parent indices and native shape
+geometry on a disposable target before using them in a site survey.
+If a future survey combines both sources, require evidence that they refer
+to the same selection before comparing counts. A verified count of two
+with only one stock entry means partial coverage. Compare nearby tiles
+with known terrain before relying on world coordinates.
+Keep coverage explicit when world identity, terrain origin or freshness
+cannot be established. Never infer placement eligibility from these reads.
+
 M01 catalog queries must distinguish verified dimensions, style tags and
 unknowns. M02 must deliver a scaled local preview independent of image capture.
 In M09, test camera movement and viewport capture separately, compare matched

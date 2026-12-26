@@ -36,10 +36,17 @@ directory. When multiple drives can reach the same addon, it uses the most
 specific matching drive root to choose the stored spelling. Equivalent drive
 aliases share the same target identity.
 
-Use an absolute drive path with backslashes for the engine addon path. The
-server rejects unknown or broken drive mappings, UNC or device paths, invalid
-Windows path components, traversal, and paths that escape the drive root or
-the configured addon.
+Use an absolute drive path with backslashes for the engine addon path. A
+disconnected removable drive can leave a symlink with a missing target. For
+example, a missing `d:` target does not prevent startup for an addon on `C:`.
+The server leaves the prefix intact. A configured addon or reported world
+that uses the disconnected drive still fails validation, even when a
+different drive can reach the same file.
+
+Duplicate drive letters, symlink loops, permission errors and mappings to
+non-directories still fail validation. The server rejects unknown drives,
+UNC or device paths, invalid Windows path components, traversal, and paths
+that escape the drive root or the configured addon.
 
 Set `ENFUSION_ALLOWED_WORLD` to the exact resource name reported by Workbench.
 An Enfusion resource name is `$project:path` or `{16HEX}path`, with a relative

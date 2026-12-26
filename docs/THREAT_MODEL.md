@@ -16,9 +16,11 @@ more hosts can race, a process can crash while applying, TCP can fragment or
 disconnect at every byte, the response can be lost after Workbench mutates, and
 a user can manually edit or Undo generated entities.
 
-The design does not treat local users with arbitrary filesystem/process access
-as attackers it can contain. Workbench's unauthenticated loopback API is also
-outside the authentication boundary; another local process could speak to it.
+The design cannot contain local users with arbitrary filesystem or process
+access. The MCP server connects to Workbench over loopback. Workbench
+controls its own listener and can bind to additional interfaces under Proton.
+Any caller that can reach the NET API can communicate with it independently
+of this server. Follow the [operating boundaries](../SECURITY.md#operating-boundaries).
 
 ## Controls
 

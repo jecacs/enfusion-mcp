@@ -241,6 +241,22 @@ def _canonical_directory(path: HostPath, label: str) -> Path:
     return canonical
 
 
+def _read_drive_mapping(
+    entry: Path, drive: str, *, allow_disconnected: bool
+) -> DriveMapping | None:
+    if not entry.is_symlink():
+        raise PathMappingError(f"dosdevices mapping {entry} is not a symlink")
+    try:
+        target = entry.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        if allow_disconnected and isinstance(error, FileNotFoundError) and entry.is_symlink():
+            return None
+        raise PathMappingError(f"broken dosdevices mapping {entry}: {error}") from error
+    if not target.is_dir():
+        raise PathMappingError(f"dosdevices mapping {entry} is not a directory")
+    return DriveMapping(drive, HostPath(os.fspath(target)))
+
+
 @dataclass(frozen=True, slots=True)
 class ProtonPathMapper:
     """Resolve paths through real symlinks in ``<prefix>/dosdevices``.
@@ -248,11 +264,15 @@ class ProtonPathMapper:
     If ``project_root`` is supplied, every result is automatically constrained
     to that canonical root.  This makes the project boundary a property of the
     mapper rather than an optional flag callers could forget.
+
+    Project-scoped mapping can proceed with disconnected drive symlinks.
+    A Wine path addressed to a disconnected drive still fails to resolve.
     """
 
     proton_prefix: HostPath
     project_root: HostPath | None = None
     _mappings: tuple[DriveMapping, ...] = field(init=False, repr=False)
+    _disconnected_drives: frozenset[str] = field(init=False, repr=False)
     _canonical_project_root: Path | None = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -261,7 +281,7 @@ class ProtonPathMapper:
         if not dosdevices.is_dir():
             raise PathMappingError(f"missing Proton dosdevices directory: {dosdevices}")
 
-        mappings_by_drive: dict[str, DriveMapping] = {}
+        mappings_by_drive: dict[str, DriveMapping | None] = {}
         try:
             entries = sorted(dosdevices.iterdir(), key=lambda item: item.name.casefold())
         except OSError as error:
@@ -274,28 +294,30 @@ class ProtonPathMapper:
             drive = match.group("drive").upper()
             if drive in mappings_by_drive:
                 raise PathMappingError(f"duplicate dosdevices mapping for drive {drive}:")
-            if not entry.is_symlink():
-                raise PathMappingError(f"dosdevices mapping {entry} is not a symlink")
-            try:
-                target = entry.resolve(strict=True)
-            except (OSError, RuntimeError) as error:
-                raise PathMappingError(f"broken dosdevices mapping {entry}: {error}") from error
-            if not target.is_dir():
-                raise PathMappingError(f"dosdevices mapping {entry} is not a directory")
-            mappings_by_drive[drive] = DriveMapping(drive, HostPath(os.fspath(target)))
-
-        if not mappings_by_drive:
-            raise PathMappingError(f"no drive mappings found in {dosdevices}")
+            mappings_by_drive[drive] = _read_drive_mapping(
+                entry, drive, allow_disconnected=self.project_root is not None
+            )
 
         # Longest canonical root wins for Host -> Wine.  The drive name is a
         # stable tie-breaker when Wine exposes aliases to the same directory.
         mappings = tuple(
             sorted(
-                mappings_by_drive.values(),
+                (mapping for mapping in mappings_by_drive.values() if mapping is not None),
                 key=lambda mapping: (-len(mapping.root.path.parts), mapping.drive),
             )
         )
+        if not mappings:
+            if mappings_by_drive:
+                raise PathMappingError(
+                    f"broken dosdevices mapping: no resolvable drives in {dosdevices}"
+                )
+            raise PathMappingError(f"no drive mappings found in {dosdevices}")
         object.__setattr__(self, "_mappings", mappings)
+        object.__setattr__(
+            self,
+            "_disconnected_drives",
+            frozenset(drive for drive, mapping in mappings_by_drive.items() if mapping is None),
+        )
 
         canonical_project_root: Path | None = None
         if self.project_root is not None:
@@ -362,6 +384,10 @@ class ProtonPathMapper:
             None,
         )
         if mapping is None:
+            if wine_path.drive in self._disconnected_drives:
+                raise PathMappingError(
+                    f"broken dosdevices mapping for Wine drive {wine_path.drive}:"
+                )
             raise PathMappingError(f"unknown Wine drive: {wine_path.drive}:")
 
         mapping_root = mapping.root.path

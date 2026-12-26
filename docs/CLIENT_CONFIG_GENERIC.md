@@ -11,6 +11,9 @@ to the same directory through the configured Proton prefix. The example uses
 `C:` mapped to the prefix's `drive_c` directory. Pass all ten `ENFUSION_*`
 values in the process environment. The server does not read `.env` files.
 See [Linux and Proton path mapping](LINUX_PROTON.md#configure-the-prefix-and-addon).
+For the separate read-only survey, keep the same environment and use the
+[survey command and arguments](SCENE_SURVEY.md#connect-a-client) instead.
+The rest of this page describes the default vegetation profile.
 
 Use the process settings below with your client's configuration format.
 

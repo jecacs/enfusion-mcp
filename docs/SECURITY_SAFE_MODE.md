@@ -19,9 +19,13 @@ or unsafe configuration prevents the STDIO server from starting.
 - The server never starts Steam/Proton/Workbench, creates a proxy/listener,
   installs/uninstalls handlers, executes a shell/script, saves a world, creates
   a layer, writes project files, or proxies arbitrary endpoints.
-- Exactly five MCP tools are registered.
+- The default profile registers exactly five vegetation tools. The separate
+  [survey profile](SCENE_SURVEY.md) registers five read-only tools.
+  An explicit `--bridge` adds only `scene_snapshot` to that profile.
+  Stock observations can describe a different open world. The server
+  reports `project_verified=false` and never uses them to authorize writes.
 - Every tool input is validated before any NET API connection.
-- Prefabs come only from an exact server-owned allowlist.
+- Placement prefabs come only from an exact server-owned allowlist.
 - Apply loads immutable transforms from SQLite rather than accepting them from
   a client.
 - Mutations are serialized across cooperating processes and never
