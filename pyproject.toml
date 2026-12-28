@@ -22,7 +22,7 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-  "mcp==2.1.1",
+  "mcp==2.4.1",
   "pydantic==2.14.4",
 ]
 
